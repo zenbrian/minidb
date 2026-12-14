@@ -1,0 +1,6 @@
+*.db
+*.log
+*.test
+*.prof
+/minidb
+/minidb.exe

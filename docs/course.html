@@ -1,0 +1,676 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>30 天手刻資料庫引擎</title>
+<meta name="claude:search" content="一份 30 天的資料庫內部原理實作課程：從 append-only log 的 KV 儲存引擎開始，接著做分頁、Buffer Pool、B+ Tree、WAL 與當機復原，最後做交易、鎖與 MVCC，並用 PostgreSQL 對照。頁面上方是一條 30 天的刻度尺，可以逐日打勾追蹤進度，每一天都有目標、必做任務、驗收標準與面試題。類似 CMU 15-445 或 Build Your Own Database 的自學路線圖。">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;700&family=Geist+Mono:wght@400;500&family=Noto+Sans+TC:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#e9eaec,#141517);--ink:light-dark(#0d0e10,#eceef0);--card:light-dark(#ffffff,#1c1e21);--mut:light-dark(#555a61,#a4a9b0);--line:light-dark(#c8cace,#2e3135);--acc:#ff4f00;--accink:light-dark(#c23a00,#ff7a3d);--soft:light-dark(#f4f4f5,#222428)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:72px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 Geist,"Noto Sans TC","PingFang TC","Microsoft JhengHei",system-ui,sans-serif;overflow-x:clip}
+.band{padding-block:clamp(28px,4vw,56px);padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px))}
+.wrap{max-width:1240px;margin:0 auto}
+h1{font-weight:500;font-size:clamp(32px,5vw,50px);line-height:1.05;margin:0 0 12px;letter-spacing:-.01em}
+h2{font-weight:500;font-size:clamp(24px,3vw,32px);line-height:1.15;margin:0 0 8px}
+h3{font-weight:500;font-size:19px;margin:22px 0 6px}
+p{margin:0 0 12px;max-width:70ch}
+a{color:var(--accink)}
+code,pre{font-family:"Geist Mono",ui-monospace,Consolas,monospace;font-size:14px}
+code{background:var(--soft);padding:1px 5px;border-radius:4px;overflow-wrap:anywhere}
+pre{background:var(--soft);border:1px solid var(--line);border-radius:8px;padding:12px 14px;margin:8px 0 12px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0}
+.lead{font-size:17px;color:var(--mut)}
+.scroll{overflow-x:auto}
+nav.links{display:flex;gap:6px;white-space:nowrap;padding:10px 0}
+nav.links a{flex:none;text-decoration:none;color:var(--ink);border:1px solid var(--line);border-radius:999px;padding:8px 14px;font-size:14px;background:var(--card)}
+nav.links a:hover,nav.links a:focus-visible{border-color:var(--acc)}
+@media(min-width:900px){.navband{position:sticky;top:0;z-index:5;background:var(--bg);border-bottom:1px solid var(--line)}}
+.navband{padding-block:0}
+/* hero */
+.hero{background:var(--bg)}
+.readout{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:16px;align-items:end;margin:28px 0 10px}
+.big{font-size:clamp(44px,8vw,84px);font-weight:500;line-height:1;font-variant-numeric:tabular-nums}
+.big small{font-size:.32em;color:var(--mut);font-weight:400}
+.now{font-size:18px}
+.now b{color:var(--accink);font-weight:500}
+.pct{font:500 15px "Geist Mono",monospace;color:var(--mut);text-align:right}
+.scale{position:relative;margin:8px 0 6px}
+.ticks{display:grid;grid-template-columns:repeat(30,minmax(0,1fr));gap:3px;align-items:end;height:120px}
+.tick{all:unset;cursor:pointer;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;height:100%;border-radius:3px}
+.tick i{display:block;width:100%;border-radius:3px 3px 0 0;background:var(--line);transition:background .2s}
+.tick span{font:500 11px "Geist Mono",monospace;color:var(--mut);margin-top:4px}
+.tick.done i{background:var(--ink)}
+.tick.cur i{background:var(--acc)}
+.tick.cur span{color:var(--accink)}
+.tick:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.tick.rv i{opacity:.55}
+.phases{display:grid;grid-template-columns:repeat(30,minmax(0,1fr));gap:3px;margin-top:8px}
+.ph{border-top:3px solid var(--ink);padding-top:6px;font-size:13px;line-height:1.3;color:var(--mut);overflow:hidden}
+.ph b{display:block;color:var(--ink);font-weight:500;font-size:14px}
+@media(max-width:700px){.tick span{display:none}.tick:nth-child(5n) span,.tick:first-child span{display:block}.ph{font-size:0}.ph b{font-size:12px}.ticks{height:90px}}
+.hero-foot{display:flex;flex-wrap:wrap;gap:10px;margin-top:22px;align-items:center}
+button,.btn{font:inherit;font-size:15px;min-height:44px;padding:0 18px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer}
+button.pri{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+button:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.note{font-size:13px;color:var(--mut)}
+/* cards / grid */
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:18px}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px 20px}
+.panel h3{margin-top:0}
+ul{padding-left:1.2em;margin:4px 0 12px}
+li{margin:3px 0}
+figure{margin:12px 0 0}
+figure svg{width:100%;height:auto;display:block;color:var(--ink)}
+figcaption{font-size:14px;color:var(--mut);margin-top:8px;max-width:80ch}
+.figwrap{overflow-x:auto}
+.figwrap svg{min-width:640px}
+/* steps */
+.steps{display:grid;gap:8px;margin-top:14px}
+.step{display:grid;grid-template-columns:7.5em minmax(0,1fr);gap:12px;align-items:center}
+.step .bar{height:34px;border-radius:6px;background:var(--soft);position:relative;overflow:hidden;border:1px solid var(--line)}
+.step .bar i{position:absolute;top:0;bottom:0;background:var(--ink)}
+.step .bar em{position:absolute;inset:0;display:flex;align-items:center;padding:0 10px;font-style:normal;font-size:14px;mix-blend-mode:difference;color:#fff}
+.step .lab{font-size:14px;color:var(--mut)}
+/* days */
+.week{margin-top:30px}
+.week>h3{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
+.week>h3 small{color:var(--mut);font-size:15px;font-weight:400}
+details.day{background:var(--card);border:1px solid var(--line);border-radius:10px;margin:8px 0;scroll-margin-top:80px}
+details.day[open]{border-color:var(--ink)}
+.dwrap{position:relative;scroll-margin-top:80px}
+.dwrap>.chk{position:absolute;top:6px;right:12px}
+details.day summary{list-style:none;cursor:pointer;display:grid;grid-template-columns:3.2em minmax(0,1fr);gap:12px;align-items:center;padding:12px 100px 12px 16px;min-height:56px}
+details.day summary::-webkit-details-marker{display:none}
+details.day summary:focus-visible{outline:2px solid var(--acc);outline-offset:-2px;border-radius:10px}
+.dn{font:500 15px "Geist Mono",monospace;color:var(--mut)}
+.dt{font-weight:500;font-size:16px;line-height:1.35}
+.dt small{display:block;font-weight:400;color:var(--mut);font-size:14px}
+.chk{display:flex;align-items:center;gap:8px;font-size:14px;color:var(--mut);min-height:44px;padding:0 4px;cursor:pointer}
+.chk input{width:22px;height:22px;accent-color:var(--acc);cursor:pointer}
+.dwrap.done .dt{color:var(--mut)}
+.dwrap.done .dn{color:var(--accink)}
+.db{padding:0 16px 16px 16px;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:4px 24px}
+.db h4{font-size:14px;font-weight:500;margin:12px 0 2px;color:var(--mut)}
+.db .full{grid-column:1/-1}
+.db ul{margin:2px 0 6px}
+.ok{border-left:3px solid var(--acc);padding:4px 0 4px 12px;margin:8px 0}
+.tag{display:inline-block;font-size:12px;border:1px solid var(--line);border-radius:999px;padding:0 8px;margin-left:6px;color:var(--mut);vertical-align:2px}
+.tag.hard{border-color:var(--acc);color:var(--accink)}
+/* interview */
+.dark{background:#141517;color:#eceef0}
+.dark .panel{background:#1c1e21;border-color:#2e3135}
+.dark pre{background:#0f1012;border-color:#2e3135;color:#eceef0}
+.dark code{background:#26292d;color:#eceef0}
+.dark .note,.dark .lead,.dark figcaption{color:#a4a9b0}
+.dark a{color:#ff7a3d}
+.verdict{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr));gap:14px;margin-top:16px}
+.verdict .panel h3 span{font:500 13px "Geist Mono",monospace;padding:2px 8px;border-radius:4px;margin-left:6px;vertical-align:2px}
+.good{background:#1f3d2b;color:#9fe0b4}
+.bad{background:#4a1d10;color:#ffb08f}
+.quote{font-size:17px;line-height:1.7;border-left:3px solid var(--acc);padding:6px 0 6px 16px;max-width:75ch}
+.copyrow{display:flex;justify-content:flex-end;margin-bottom:-4px}
+.copyrow button{min-height:36px;font-size:13px;padding:0 12px}
+footer{font-size:14px;color:var(--mut)}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+
+<header class="band hero">
+<div class="wrap">
+<h1>30 天手刻資料庫引擎</h1>
+<p class="lead">從一個只會往檔尾追加的 log 開始，做到有分頁、B+ Tree、WAL 復原和交易鎖的 KV 儲存引擎。每一天都對照 PostgreSQL 的真實做法，第 30 天回答那題「兩個人同時選同一堂課，資料庫怎麼鎖？」。</p>
+<div class="readout">
+<div>
+<div class="big" id="bigDay">Day 1<small> / 30</small></div>
+<div class="now">下一步：<b id="nowTitle">全景圖、專案骨架與參考模型</b></div>
+</div>
+<div class="pct" id="pct">完成 0 / 30</div>
+</div>
+<div class="scale">
+<div class="ticks" id="ticks" role="list" aria-label="30 天進度刻度"></div>
+<div class="phases" id="phases"></div>
+</div>
+<div class="hero-foot">
+<button class="pri" id="goNow" type="button">打開今天的內容</button>
+<button id="goInterview" type="button">先看面試題解答</button>
+<span class="note" id="saveNote">打勾會記在這個瀏覽器裡。</span>
+</div>
+</div>
+</header>
+
+<div class="band navband">
+<div class="wrap">
+<nav class="links scroll" aria-label="章節">
+<a href="#how">怎麼上這門課</a>
+<a href="#arch">最終成品架構</a>
+<a href="#w1">第 1 週 Log KV</a>
+<a href="#w2">第 2 週 分頁與 B+ Tree</a>
+<a href="#w3">第 3 週 掃描與 WAL</a>
+<a href="#w4">第 4 週 交易與鎖</a>
+<a href="#interview">面試題解答</a>
+<a href="#refs">參考資料</a>
+</nav>
+</div>
+</div>
+
+<section class="band" id="how">
+<div class="wrap">
+<h2>怎麼上這門課：每天 2–3 小時，先讓測試說話</h2>
+<p class="lead">每天的節奏是 30 分鐘讀概念、90 分鐘寫程式、最後跑驗收測試，再用三句話把今天學到的寫進 <code>NOTES.md</code>。落後的時候只做「必做」，第 7、14、21 天是複習加補進度。</p>
+<div class="grid2">
+<div class="panel">
+<h3>語言建議用 Go</h3>
+<ul>
+<li><code>encoding/binary</code> 直接處理位元組，檔案格式一目了然。</li>
+<li><code>os.File.Sync()</code> 就是 fsync，持久性實驗做得出真實差距。</li>
+<li>goroutine 加上 <code>go test -race</code>，最適合重現「兩人同時選課」。</li>
+<li>BoltDB、Badger、Pebble 都是 Go 寫的，卡關時有真實程式碼可讀。</li>
+</ul>
+<p class="note">想用 Rust、Java 或 Python 也可以：檔案格式、介面和測試設計都跟語言無關。</p>
+</div>
+<div class="panel">
+<h3>一套測試跑所有引擎</h3>
+<p>第 1 天先寫一個用 map 做的 <code>MemKV</code> 當「正確答案」。之後每做一個新引擎（Log KV、B+ Tree、加了 WAL 的版本），都跑同一套測試，再加上隨機操作的差分測試和當機注入測試。這是資料庫團隊真正在用的方法，也是你面試時可以講的工程亮點。</p>
+</div>
+<div class="panel">
+<h3>準備一個本機 PostgreSQL</h3>
+<p>幾乎每天都有一個「PG 對照」小實驗，用兩個 psql 視窗觀察鎖、頁面和 WAL。</p>
+<pre><code>docker run --name pg -e POSTGRES_PASSWORD=dev -p 127.0.0.1:5432:5432 -d postgres:17
+docker exec -it pg psql -U postgres</code></pre>
+</div>
+</div>
+
+<h3>專案結構</h3>
+<div class="grid2">
+<pre><code>minidb/
+  kv.go         // KV 介面與錯誤定義
+  memkv/        // Day 1：參考模型
+  logkv/        // 第 1 週：append-only log + keydir
+  page/         // 第 2 週：pager、slotted page
+  buffer/       // buffer pool
+  btree/        // B+ Tree
+  wal/          // 第 3 週：WAL 與復原
+  txn/          // 第 4 週：鎖管理、MVCC
+  kvtest/       // 共用測試、差分測試、當機注入
+  cmd/minidb/   // 小 REPL：put / get / scan / begin
+  NOTES.md</code></pre>
+<div>
+<div class="copyrow"><button type="button" data-copy="ifc">複製</button></div>
+<pre id="ifc"><code>type KV interface {
+    Put(key, value []byte) error
+    Get(key []byte) ([]byte, error) // 找不到回 ErrNotFound
+    Delete(key []byte) error
+    Scan(start, end []byte) (Iterator, error) // [start, end)
+    Close() error
+}
+
+type Iterator interface {
+    Next() bool
+    Key() []byte
+    Value() []byte
+    Err() error
+    Close() error
+}</code></pre>
+</div>
+</div>
+</div>
+</section>
+
+<section class="band" id="arch" style="background:var(--card)">
+<div class="wrap">
+<h2>第 30 天你手上會有這個引擎</h2>
+<p class="lead">左邊是主線：一個請求從 API 一路往下走到磁碟上的頁。右邊的 WAL 是讓它當機也不會壞掉的關鍵，橘色那條規則就是第 3 週的重點。</p>
+<figure>
+<div class="figwrap">
+<svg viewBox="0 0 900 472" role="img" aria-label="minidb 架構：KV API、交易與鎖管理、B+ Tree、Buffer Pool、Pager 由上而下，最後寫到 data.db；B+ Tree 修改前先寫 WAL，Buffer Pool 寫回髒頁前要先把 WAL flush 到磁碟，當機後用 wal.log 重放到 data.db。第 1 週的 Log KV 是同一個介面的另一個實作。">
+<defs>
+<marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+<marker id="ara" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff4f00"/></marker>
+</defs>
+<g font-family="Geist,'Noto Sans TC',sans-serif" font-size="14" fill="currentColor">
+<g fill="none" stroke="currentColor" stroke-width="1.5">
+<rect x="40" y="20" width="500" height="48" rx="8"/>
+<rect x="40" y="96" width="500" height="48" rx="8"/>
+<rect x="40" y="172" width="500" height="48" rx="8"/>
+<rect x="40" y="248" width="500" height="48" rx="8"/>
+<rect x="40" y="324" width="500" height="48" rx="8"/>
+<rect x="630" y="160" width="240" height="120" rx="8"/>
+<rect x="630" y="20" width="240" height="100" rx="8" stroke-dasharray="5 4"/>
+<path d="M190 400h186l14 14v44h-200z"/><path d="M376 400v14h14"/>
+<path d="M660 400h166l14 14v44h-180z"/><path d="M826 400v14h14"/>
+</g>
+<text x="58" y="49" font-weight="700">KV API</text><text x="128" y="49">Put · Get · Delete · Scan · Begin/Commit</text>
+<text x="58" y="125" font-weight="700">交易與鎖</text><text x="134" y="125">2PL 鎖管理 · 死結偵測 · MVCC</text>
+<text x="58" y="201" font-weight="700">B+ Tree</text><text x="132" y="201">搜尋 · 分裂 · 葉節點鏈結掃描</text>
+<text x="58" y="277" font-weight="700">Buffer Pool</text><text x="160" y="277">frame · pin · dirty · LRU</text>
+<text x="58" y="353" font-weight="700">Pager</text><text x="114" y="353">4KB 頁 · meta 頁 · free list</text>
+<g font-family="'Geist Mono',monospace" font-size="12" fill-opacity=".6" text-anchor="end">
+<text x="526" y="49">D1</text><text x="526" y="125">D23–28</text><text x="526" y="201">D11–16</text><text x="526" y="277">D10</text><text x="526" y="353">D8–9</text><text x="856" y="186">D18–22</text><text x="856" y="44">D1–7</text>
+</g>
+<text x="648" y="192" font-weight="700">WAL 預寫日誌</text>
+<text x="648" y="220">LSN · commit 記錄</text>
+<text x="648" y="244">checkpoint · redo 復原</text>
+<text x="648" y="48" font-weight="700">第 1 週：Log KV</text>
+<text x="648" y="74">keydir 雜湊索引</text>
+<text x="648" y="98">同一個介面、同一套測試</text>
+<text x="290" y="434" text-anchor="middle">data.db（一頁一頁）</text>
+<text x="750" y="434" text-anchor="middle">wal.log（只追加）</text>
+<g stroke="currentColor" stroke-width="1.5" fill="none">
+<line x1="290" y1="68" x2="290" y2="94" marker-end="url(#ar)"/>
+<line x1="290" y1="144" x2="290" y2="170" marker-end="url(#ar)"/>
+<line x1="290" y1="220" x2="290" y2="246" marker-end="url(#ar)"/>
+<line x1="290" y1="296" x2="290" y2="322" marker-end="url(#ar)"/>
+<line x1="290" y1="372" x2="290" y2="398" marker-end="url(#ar)"/>
+<line x1="540" y1="196" x2="628" y2="196" marker-end="url(#ar)"/>
+<line x1="750" y1="280" x2="750" y2="398" marker-end="url(#ar)"/>
+<line x1="540" y1="44" x2="628" y2="44" stroke-dasharray="5 4" marker-end="url(#ar)"/>
+<line x1="658" y1="444" x2="392" y2="444" stroke-dasharray="5 4" marker-end="url(#ar)"/>
+</g>
+<line x1="540" y1="272" x2="628" y2="262" stroke="#ff4f00" stroke-width="2" marker-end="url(#ara)"/>
+<g font-size="12">
+<text x="300" y="87">每個操作</text>
+<text x="300" y="163">加鎖後讀寫</text>
+<text x="300" y="239">fetch / unpin 頁</text>
+<text x="300" y="315">髒頁寫回</text>
+<text x="300" y="391">pread / pwrite 整頁</text>
+<text x="584" y="188" text-anchor="middle">先寫 log</text>
+<text x="584" y="36" text-anchor="middle">另一個實作</text>
+<text x="760" y="344">append + fsync</text>
+<text x="525" y="436" text-anchor="middle">當機後 redo 重放</text>
+<text x="584" y="296" text-anchor="middle" fill="#ff4f00" font-weight="700">先 flush WAL</text>
+</g>
+</g>
+</svg>
+</div>
+<figcaption>一個 Put 從上往下走：拿鎖、在 B+ Tree 裡找到葉節點、透過 Buffer Pool 修改記憶體裡的頁。修改先寫進 WAL；Buffer Pool 要把髒頁寫回 data.db 之前，必須確定描述這個修改的 WAL 已經在磁碟上。</figcaption>
+</figure>
+</div>
+</section>
+
+<main class="band" id="days">
+<div class="wrap">
+<h2>30 天課表</h2>
+<p class="lead">點開每一天看目標、必做、驗收標準和 PostgreSQL 對照；做完就打勾，上面的刻度尺會跟著前進。</p>
+<div id="weeks"></div>
+</div>
+</main>
+
+<section class="band dark" id="interview">
+<div class="wrap">
+<h2>面試題：兩個人同時搶同一堂課的最後一個名額，資料庫怎麼鎖？</h2>
+<p class="lead">答案的第一句應該是「要看 SQL 怎麼寫」。同一個需求有三種常見寫法，PostgreSQL 的行為完全不同，其中兩種會超賣。這一節是第 23–30 天要親手重現的內容，先放在這裡給你預習。</p>
+<figure>
+<div class="figwrap">
+<svg viewBox="0 0 900 300" role="img" aria-label="時間軸：T1 先執行條件式 UPDATE 並拿到 id=42 那一列的列鎖；T2 對同一列 UPDATE 時被擋住，等待 T1 的交易結束；T1 提交後，T2 被喚醒並用新版本重新檢查 WHERE，enrolled=30 已不小於 30，所以更新 0 列，回傳額滿。">
+<defs><marker id="ar2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<g font-family="Geist,'Noto Sans TC',sans-serif" font-size="13" fill="currentColor">
+<text x="20" y="75" font-weight="700" font-size="14">T1 小明</text>
+<text x="20" y="155" font-weight="700" font-size="14">id=42 這一列</text>
+<text x="20" y="235" font-weight="700" font-size="14">T2 小華</text>
+<line x1="140" y1="282" x2="880" y2="282" stroke="currentColor" stroke-opacity=".5" marker-end="url(#ar2)"/>
+<text x="880" y="298" text-anchor="end" fill-opacity=".7" font-size="12">時間</text>
+<line x1="520" y1="40" x2="520" y2="276" stroke="currentColor" stroke-dasharray="3 4" stroke-opacity=".5"/>
+<line x1="160" y1="70" x2="520" y2="70" stroke="currentColor" stroke-width="6" stroke-linecap="round"/>
+<circle cx="160" cy="70" r="6"/><circle cx="230" cy="70" r="6"/><circle cx="520" cy="70" r="7"/>
+<text x="160" y="50" text-anchor="middle">BEGIN</text>
+<text x="230" y="98">UPDATE … WHERE enrolled &lt; capacity：拿到列鎖</text>
+<text x="528" y="50" font-weight="700">COMMIT</text>
+<rect x="230" y="136" width="290" height="36" rx="6" fill="none" stroke="currentColor"/>
+<text x="244" y="159">enrolled=29 · xmax=T1（列鎖）</text>
+<rect x="520" y="136" width="340" height="36" rx="6" fill="currentColor" fill-opacity=".12" stroke="currentColor"/>
+<text x="534" y="159">enrolled=30（T1 提交的新版本）</text>
+<line x1="300" y1="230" x2="520" y2="230" stroke="#ff4f00" stroke-width="6" stroke-dasharray="10 6"/>
+<line x1="520" y1="230" x2="640" y2="230" stroke="currentColor" stroke-width="6" stroke-linecap="round"/>
+<circle cx="300" cy="230" r="6"/><circle cx="520" cy="230" r="6"/><circle cx="640" cy="230" r="7"/>
+<text x="300" y="210" text-anchor="middle">UPDATE 同一列</text>
+<text x="306" y="258" fill="#ff7a3d">等待 T1 結束（等的是 T1 的交易鎖）</text>
+<text x="528" y="210">被喚醒，用新版本重算 WHERE</text>
+<text x="540" y="258" font-weight="700">30 &lt; 30 不成立 → 更新 0 列 → 回「額滿」</text>
+</g>
+</svg>
+</div>
+<figcaption>預設的 READ COMMITTED 下，條件式 UPDATE 不會超賣：第二個交易排隊等列鎖，輪到它時重新檢查條件。如果改成 REPEATABLE READ，T2 會直接收到 could not serialize access due to concurrent update，要由程式重試。</figcaption>
+</figure>
+
+<div class="verdict">
+<div class="panel">
+<h3>寫法 1：條件式 UPDATE<span class="good">不會超賣</span></h3>
+<pre><code>UPDATE courses
+   SET enrolled = enrolled + 1
+ WHERE id = $1 AND enrolled &lt; capacity;
+-- 影響 1 列：選上；0 列：額滿</code></pre>
+<p>檢查和修改在同一條指令裡完成。第一個人拿到列鎖，第二個人等；輪到第二個人時，PG 會拿最新版本重新評估 WHERE。</p>
+</div>
+<div class="panel">
+<h3>寫法 2：先 SELECT 再 UPDATE<span class="bad">lost update</span></h3>
+<pre><code>SELECT enrolled FROM courses WHERE id = $1;  -- 兩人都讀到 29
+-- 程式判斷 29 &lt; 30，於是…
+UPDATE courses SET enrolled = 30 WHERE id = $1;</code></pre>
+<p>一般 SELECT 不拿鎖，MVCC 讓它讀快照，所以兩人都通過檢查，名額被賣兩次。修法：<code>SELECT … FOR UPDATE</code>（悲觀鎖）、加 <code>version</code> 欄位做樂觀鎖，或用 SERIALIZABLE 加重試。</p>
+</div>
+<div class="panel">
+<h3>寫法 3：COUNT(*) 再 INSERT<span class="bad">write skew</span></h3>
+<pre><code>SELECT count(*) FROM enrollments WHERE course_id = $1; -- 都是 29
+INSERT INTO enrollments(student_id, course_id) VALUES ($2, $1);</code></pre>
+<p>兩人插入的是不同的列，沒有共同的列可以鎖，READ COMMITTED 和 REPEATABLE READ 都會超賣，只有 SERIALIZABLE（SSI）會擋下其中一個。修法：先 <code>SELECT … FROM courses WHERE id = $1 FOR UPDATE</code> 鎖住課程那一列，把衝突集中到一列上。</p>
+</div>
+</div>
+
+<div class="grid2" style="margin-top:18px">
+<div class="panel">
+<h3>Redis 那層呢？</h3>
+<p>Redis 用單執行緒執行指令，一個 Lua 腳本會完整執行完才換下一個，所以「檢查＋扣名額」放在同一個腳本裡就是原子的，不需要鎖。它適合當第一道閘門擋流量，但 PG 才是最終的正確答案：Redis 扣了、PG 卻寫失敗時，要有補償（加回名額）或佇列重試和對帳。</p>
+<div class="copyrow"><button type="button" data-copy="lua">複製</button></div>
+<pre id="lua"><code>-- KEYS[1]=seats:42  KEYS[2]=students:42  ARGV[1]=學生 id
+if redis.call('SISMEMBER', KEYS[2], ARGV[1]) == 1 then return -2 end
+local left = tonumber(redis.call('GET', KEYS[1]) or '0')
+if left &lt;= 0 then return -1 end
+redis.call('DECR', KEYS[1])
+redis.call('SADD', KEYS[2], ARGV[1])
+return left - 1</code></pre>
+</div>
+<div class="panel">
+<h3>面試官常見的追問</h3>
+<ul>
+<li><b>表鎖會互擋嗎？</b>UPDATE 只拿表級的 ROW EXCLUSIVE，彼此不衝突；真正互斥的是列鎖。</li>
+<li><b>列鎖存在哪？</b>寫在 tuple header 的 xmax，不佔共享記憶體，所以能同時鎖幾百萬列。一般 UPDATE 拿 FOR NO KEY UPDATE，DELETE 或改到唯一鍵拿 FOR UPDATE。</li>
+<li><b>怎麼觀察？</b>在 <code>pg_locks</code> 會看到等待者在等對方 <code>transactionid</code> 的 ShareLock；<code>pg_blocking_pids(pid)</code> 直接告訴你誰擋住誰。</li>
+<li><b>同一人連點兩次？</b><code>UNIQUE(student_id, course_id)</code>。兩個交易同時插入同一組時，第二個會等第一個結束，第一個提交就回 unique violation。</li>
+<li><b>一次選多門課？</b>大家都照 course_id 排序再鎖，避免死結；PG 在 deadlock_timeout（預設 1 秒）後偵測並中止其中一個。</li>
+<li><b>熱門課很慢？</b>所有交易在同一列上排隊，吞吐量受限於「持鎖時間＋提交時的 fsync」。交易要短，或先在 Redis 或佇列削峰。</li>
+</ul>
+</div>
+</div>
+
+<h3 style="margin-top:28px">30 秒版本：面試時可以這樣講</h3>
+<div class="copyrow"><button type="button" data-copy="ans">複製</button></div>
+<p class="quote" id="ans">要看 SQL 怎麼寫。我會用一條條件式 UPDATE：<code>SET enrolled = enrolled + 1 WHERE id = ? AND enrolled &lt; capacity</code>。PostgreSQL 執行 UPDATE 時會對那一列加列鎖，第二個人的 UPDATE 會等第一個交易提交；在預設的 READ COMMITTED 下，它會用最新版本重新檢查 WHERE，名額滿了就更新 0 列，我回傳額滿，所以不會超賣。如果寫成先 SELECT 再 UPDATE，一般 SELECT 讀的是 MVCC 快照、不拿鎖，就會 lost update，要改用 SELECT FOR UPDATE 或樂觀鎖。選課紀錄表另外有 UNIQUE(student_id, course_id) 防重複送出。Redis 那層用 Lua 腳本做原子扣減擋流量，因為 Redis 單執行緒執行指令；但 PG 是最終的 source of truth，兩邊不一致時用補償和對帳處理。</p>
+</div>
+</section>
+
+<section class="band" id="refs">
+<div class="wrap">
+<h2>參考資料：卡關時翻這些</h2>
+<div class="grid2">
+<div class="panel">
+<h3>書</h3>
+<ul>
+<li>Designing Data-Intensive Applications（Kleppmann），第 3 章儲存引擎、第 7 章交易。全課程的主教材。</li>
+<li>Database Internals（Petrov），第 1–5 章：檔案格式、B-Tree、buffer 與復原。</li>
+<li><a href="https://build-your-own.org/database/">Build Your Own Database From Scratch in Go</a>：用 Go 做 B+ Tree KV，第 2 週卡關時對照。</li>
+</ul>
+</div>
+<div class="panel">
+<h3>課程與論文</h3>
+<ul>
+<li><a href="https://15445.courses.cs.cmu.edu/">CMU 15-445/645</a>：Andy Pavlo 的資料庫系統課，影片公開，對照每週主題看。</li>
+<li><a href="https://riak.com/assets/bitcask-intro.pdf">Bitcask 論文</a>：6 頁，第 1 週的設計藍本。</li>
+<li><a href="https://db.cs.cmu.edu/mmap-cidr2022/">Are You Sure You Want to Use MMAP in Your DBMS?</a>：為什麼資料庫要自己做 Buffer Pool。</li>
+<li>ARIES（Mohan 等人，1992）：WAL 與復原的經典，第 18 天讀第 1–3 節即可。</li>
+</ul>
+</div>
+<div class="panel">
+<h3>PostgreSQL 原文件</h3>
+<ul>
+<li><a href="https://www.postgresql.org/docs/current/explicit-locking.html">Explicit Locking</a>：表鎖、列鎖模式與死結。</li>
+<li><a href="https://www.postgresql.org/docs/current/transaction-iso.html">Transaction Isolation</a>：各隔離等級下 UPDATE 遇到併發時的行為。</li>
+<li><a href="https://www.postgresql.org/docs/current/wal-intro.html">Write-Ahead Logging</a> 與 <a href="https://www.postgresql.org/docs/current/pageinspect.html">pageinspect</a>。</li>
+<li><a href="https://www.interdb.jp/pg/">The Internals of PostgreSQL</a>：有大量圖解的 PG 內部原理。</li>
+</ul>
+</div>
+</div>
+</div>
+</section>
+
+<footer class="band">
+<div class="wrap">
+<p>在 claude.ai 登入後開啟，打勾進度會存到你的帳號，只有你看得到；否則只存在目前這個瀏覽器。</p>
+</div>
+</footer>
+
+<script>
+{
+const W=[
+{id:"w1",n:"第 1 週",t:"Log KV：先寫一個只會往後加的資料庫",a:1,b:7,p:"Log KV"},
+{id:"w2",n:"第 2 週",t:"分頁與 B+ Tree：讓資料有秩序地放在磁碟上",a:8,b:14,p:"分頁＋B+ Tree"},
+{id:"w3",n:"第 3 週",t:"掃描、刪除與 WAL：讓引擎當機也不壞",a:15,b:21,p:"掃描＋WAL"},
+{id:"w4",n:"第 4 週＋2 天",t:"Checkpoint、交易與鎖：回答那題面試題",a:22,b:30,p:"交易與鎖"}
+];
+const D=[
+{n:1,t:"全景圖、專案骨架與參考模型",s:"搞清楚資料庫由哪些元件組成，寫好之後 30 天都會用到的測試地基。",
+c:"資料庫分層：SQL → 執行器 → 存取方法（B+ Tree、heap）→ Buffer Pool → 磁碟；旁邊是 WAL 和鎖管理。|為什麼磁碟慢：隨機 I/O 與循序 I/O、OS page cache。|儲存引擎只負責最下面幾層：把 key/value 安全地放到磁碟上，再快速拿回來。",
+m:"建立 Go module 與專案目錄|定義 KV、Iterator 介面與 ErrNotFound|用 map 寫 MemKV（Scan 時把 key 排序）|在 kvtest/ 寫共用測試 <code>RunSuite(t, open func() KV)</code>：寫入、覆寫、刪除、Scan 的邊界",
+o:"寫 cmd/minidb 的 REPL：<code>put k v</code>、<code>get k</code>、<code>scan a z</code>",
+ok:"<code>go test ./...</code> 全綠，MemKV 通過共用測試。",
+pg:"在 psql 執行 <code>SHOW shared_buffers;</code>，用一句話說出一條 UPDATE 會經過 PG 的哪些元件。"},
+{n:2,t:"記錄格式與 PUT：把資料追加到檔尾",s:"設計第一個二進位檔案格式，PUT 永遠只做一件事：append。",
+c:"append-only 為什麼快：循序寫、不改舊資料，當機時最多壞掉最後一筆。|長度前綴編碼、位元組序、CRC32 校驗。|log 就是資料庫：WAL、複製、Kafka 都是同一個概念。",
+m:"定義紀錄格式：<code>crc32(4) · type(1) · keyLen(4) · valLen(4) · key · value</code>，type 1 是 PUT、2 是 DELETE|寫 <code>encode</code> 與 <code>decode</code>|實作 LogKV.Put：用 O_APPEND 開檔，寫入一筆紀錄",
+o:"用 fuzz test 驗證任意 key/value 都能 encode 再 decode 還原",
+ok:"寫入 1,000 筆後用 hexdump 看得懂檔案；CRC 錯一個 bit 時 decode 會回錯誤。",
+pg:"這個格式和 PG 的 WAL 紀錄（header、CRC、資料）是同一個想法，第 18 天會直接重用它。"},
+{n:3,t:"GET：從全檔掃描到雜湊索引",s:"先感受沒有索引有多慢，再加上 Bitcask 的 keydir。",
+c:"沒有索引時 GET 要從頭掃到尾，而且最後一筆才算數。|雜湊索引：記憶體裡存 key → (offset, size)，GET 只要一次 pread。|代價：所有 key 都要放得進記憶體，而且做不到範圍查詢。",
+m:"先寫全檔掃描版 GET，量 10 萬筆時的耗時|加入 keydir：<code>map[string]entry</code>，Put 時更新|GET 用 <code>ReadAt</code> 讀單筆並驗證 CRC|寫 benchmark 比較兩個版本",
+o:"用 pprof 看全掃描版的時間花在哪",
+ok:"LogKV 通過共用測試；10 萬筆時有索引的 GET 比全掃描快上千倍。",
+pg:"面試題：PG 的 hash index 和 B-tree index 差在哪？為什麼 hash index 幫不了 <code>ORDER BY</code> 和 <code>BETWEEN</code>？"},
+{n:4,t:"DELETE 與重啟：最簡單的復原機制",s:"用墓碑刪除資料，重啟時重放整個 log 重建索引。",
+c:"只能追加，所以刪除也是寫一筆墓碑（tombstone）。|重啟就是從頭讀 log、重建 keydir：你寫的第一個 recovery。|當機可能留下寫一半的最後一筆，用 CRC 或長度不足偵測，截掉尾巴。|前綴性質：當機後看到的應該是已確認寫入的某個前綴。",
+m:"Delete 寫入 type 2 的紀錄並從 keydir 移除|Open() 時掃描整個檔案重建 keydir|遇到殘缺或 CRC 錯誤的尾巴就截斷|測試：寫入、關閉、重開，資料一致",
+o:"當機注入：寫完 N 筆後把檔案截斷在隨機位置，重開後必須等於前 k 筆的狀態",
+ok:"隨機截斷 1,000 次，每次重開都不報錯，而且結果等於某個前綴。",
+pg:"想一想：資料有 10GB 時，重放整個 log 要多久？這就是第 22 天 checkpoint 要解決的問題。"},
+{n:5,t:"持久性：fsync、page cache 與 group commit",s:"搞懂寫入成功到底寫到哪裡，以及安全與速度的取捨。",
+c:"write() 只寫到 OS 的 page cache，斷電就沒了；fsync 才保證落到磁碟。|Redis AOF 的 appendfsync always、everysec、no 就是這個取捨，everysec 最多掉約 1 秒的資料。|group commit：多個寫入合併成一次 fsync，吞吐量大增。",
+m:"加入 SyncMode 選項：Always、EveryInterval、Never|benchmark 三種模式的每秒寫入數|實作 group commit：寫入者把紀錄送進 channel，單一 goroutine 批次寫入、fsync 一次，再通知所有等待者",
+o:"用 16 個 goroutine 併發寫入，比較有沒有 group commit 的吞吐量",
+ok:"能用自己量到的數字說明 Always 比 Never 慢幾倍，group commit 補回多少。",
+pg:"對照 PG 的 <code>synchronous_commit</code> 和 <code>commit_delay</code>。面試題：熱門課的選課交易，瓶頸為什麼常常是 commit 的 fsync？"},
+{n:6,t:"Compaction 與 SCAN 的難題",s:"回收被覆寫的舊資料，並發現雜湊索引做不好範圍查詢。",
+c:"一直覆寫同一個 key，檔案會無限長大，所以需要 compaction。|原子替換檔案：寫暫存檔 → fsync → rename → fsync 目錄。|寫放大與空間放大。|雜湊索引做 SCAN 只能把所有 key 拿出來排序。",
+m:"檔案超過門檻就切換到新的 segment 檔|實作 Compact()：把仍有效的 key 寫進新檔，再原子替換|用「全部 key 排序後過濾」先做出 SCAN",
+o:"寫 hint 檔（只存 key 與 offset），讓重啟不用讀 value",
+ok:"覆寫同一批 key 100 次再 compaction，檔案回到一份的大小；compaction 途中任一步當機，重開資料都正確。",
+pg:"PG 的 UPDATE 也不原地覆寫，而是寫新版本，舊版本由 VACUUM 回收，概念上就是 compaction。"},
+{n:7,rv:1,t:"複習：隨機差分測試與第一週總結",s:"用隨機測試把 bug 抓出來，寫下 Bitcask 式設計的優缺點。",
+c:"差分測試：同一串隨機操作同時餵給 MemKV 和 LogKV，每一步結果都要一樣。|把「重開」也當成一種隨機操作，才測得到復原的 bug。",
+m:"在 kvtest/ 寫隨機差分測試：put、get、delete、scan、reopen、compact|修掉找到的 bug|在 NOTES.md 寫一頁 Log KV 的優缺點",
+o:"讀 DDIA 第 3 章前半與 Bitcask 論文",
+ok:"隨機差分測試跑 10 萬步不出錯。",
+pg:"自我檢查：寫入為什麼快？索引為什麼一定要在記憶體？為什麼做不了範圍查詢？重開為什麼越來越慢？"},
+{n:8,t:"頁（Page）與 Pager",s:"把檔案切成固定大小的頁，用頁號定址。",
+c:"磁碟與 OS 都以區塊為單位讀寫，資料庫也以頁為單位：PG 8KB、InnoDB 16KB、SQLite 預設 4KB。|頁號 × 頁大小 = 檔案偏移量。|第 0 頁是 meta 頁：magic、版本、頁大小、根節點頁號、free list 開頭、總頁數。|free list：被釋放的頁串成鏈結串列，配置時優先重用。",
+m:"寫 pager：ReadPage(id)、WritePage(id, buf)、Allocate()、Free(id)|實作 meta 頁的編碼與讀寫|free list：用被釋放的頁本身存下一個空頁的頁號",
+o:"每頁尾端加 CRC，讀取時驗證，偵測寫一半的頁",
+ok:"配置 1,000 頁、釋放 500 頁、再配置 500 頁，檔案大小不變；重開後 meta 正確。",
+pg:"<code>SELECT ctid, * FROM courses;</code> 裡的 ctid =（頁號, 頁內第幾筆），就是今天的定址方式。"},
+{n:9,hard:1,t:"Slotted page：一頁裡放長度不一的紀錄",s:"實作資料庫最經典的頁面格式，並親眼看 PG 的真實頁面。",
+c:"頁首、slot 陣列從前往後長，紀錄從後往前長，中間是空閒空間。|slot 讓紀錄有穩定的編號，頁內搬移時編號不變。|刪除只標記 slot，之後再做頁內整理。|PG 的 heap page 就是這個結構：line pointer 加上從尾端長回來的 tuple。",
+m:"實作 SlottedPage：Insert、Get、Delete、Compact|空間不足時回傳 ErrPageFull|測試：塞滿一頁、刪一半、整理後能再塞",
+o:"寫 dump 工具把一頁印成人看得懂的格式",
+ok:"隨機插入與刪除 1 萬次，所有 slot 內容正確，空閒空間計算無誤。",
+pg:"<code>CREATE EXTENSION pageinspect;</code> 後執行 <code>SELECT lp, lp_off, lp_len, t_xmin, t_xmax FROM heap_page_items(get_raw_page('courses', 0));</code>。記住 t_xmax，第 29 天的列鎖就寫在這裡。"},
+{n:10,hard:1,t:"Buffer Pool：決定哪些頁留在記憶體",s:"用有限的記憶體快取頁，並負責把改過的頁寫回去。",
+c:"frame、page table（頁號 → frame）、pin count、dirty 旗標。|替換策略：LRU 或 Clock（PG 用 clock-sweep）。|被 pin 住的頁不能換出；全部被 pin 住時要回錯誤。|為什麼不直接用 mmap：資料庫必須控制寫回順序，這是第 19 天 WAL 規則的伏筆。",
+m:"實作 FetchPage、NewPage、UnpinPage(id, dirty)、FlushPage、FlushAll|實作 LRU 或 Clock 替換器|測試：3 個 frame 時驗證換出順序，dirty 頁換出時有寫回",
+o:"加上命中率統計，之後的 benchmark 會用到",
+ok:"frame 數只有總頁數 10% 時，隨機讀寫結果依然正確；忘記 unpin 的 bug 會被測試抓到。",
+pg:"執行 <code>EXPLAIN (ANALYZE, BUFFERS)</code>，比較 shared hit 與 read；調 shared_buffers 就是在調這一層。"},
+{n:11,t:"B+ Tree 理論與節點格式",s:"理解為什麼磁碟上的索引幾乎都是 B+ Tree，並設計節點在頁裡的格式。",
+c:"扇出大所以樹很矮：一個節點放 200 個 key，三層就能放 800 萬筆。|內部節點只負責導航，資料都在葉節點；葉節點用兄弟指標串起來給範圍查詢用。|叢集索引（InnoDB 的表就是一棵主鍵 B+ Tree）與 heap 加次級索引（PG 的索引指向 ctid）。",
+m:"定義節點格式：頁首（type、nkeys、右兄弟頁號）、offset 陣列、key/value 資料區|內部節點存 key 與子節點頁號，葉節點存 key 與 value|實作節點內二分搜尋",
+o:"算算看：4KB 頁、平均 key 20 位元組時，你的樹扇出多少，三層能放幾筆",
+ok:"節點 encode/decode 往返正確；二分搜尋對空節點、單一 key 都正確。",
+pg:"用 <code>bt_metap('courses_pkey')</code> 與 <code>bt_page_stats</code> 看 PG 索引有幾層、每頁幾個 key。"},
+{n:12,t:"搜尋與不分裂的插入",s:"從根走到葉，把 GET 和最簡單的 PUT 做出來。",
+c:"根節點頁號存在 meta 頁。|搜尋路徑：每層二分搜尋找子節點，直到葉節點。|每次 Fetch 都要對應一次 Unpin，否則 Buffer Pool 很快就被 pin 滿。",
+m:"初始化：空樹的根是一個空葉節點|實作 Get：從根往下走|實作葉節點內的插入與覆寫（先假設一定放得下）",
+o:"寫 <code>withPage(id, fn)</code> 輔助函式，保證 pin 與 unpin 成對",
+ok:"單一葉節點內的插入、覆寫、查詢通過測試，最後所有 pin count 歸零。",
+pg:"<code>EXPLAIN SELECT * FROM courses WHERE id = 42;</code> 出現 Index Scan 時，PG 做的就是今天這件事。"},
+{n:13,hard:1,t:"分裂：B+ Tree 最關鍵的一天",s:"節點放不下時一分為二，把分隔 key 往上推，必要時長出新的根。",
+c:"葉節點分裂：右半搬到新頁，分隔 key 複製一份到父節點。|內部節點分裂：中間的 key 上移，不留在原層。|根分裂時樹長高一層，這是樹變高的唯一方式。|用路徑堆疊記住從根到葉經過的節點。",
+m:"實作葉節點與內部節點分裂|實作根分裂|寫 checkInvariants()：key 有序、落在父節點的分隔範圍內、所有葉同深度、兄弟指標正確|寫 Dump() 把樹印出來",
+o:"測試時把頁大小設成 256 位元組，逼出大量分裂",
+ok:"隨機插入 10 萬筆，每 1,000 筆跑一次 checkInvariants 都通過，所有 key 都查得到。",
+pg:"面試題：為什麼用遞增 id 當主鍵，插入效能比 UUIDv4 好？提示：想想分裂都發生在哪裡。"},
+{n:14,rv:1,t:"複習：B+ Tree 通過共用測試",s:"讓 B+ Tree 引擎跑過第 1 週的同一套測試，順便補進度。",
+c:"同一個 KV 介面、不同實作，測試一行都不用改，這就是介面設計的價值。",
+m:"B+ Tree 引擎實作 KV 介面（Scan 可以先留空）|跑共用測試與隨機差分測試|在 NOTES.md 畫出一次分裂前後的樹",
+o:"讀 Database Internals 第 2–4 章，或看 CMU 15-445 的 B+ Tree 講次",
+ok:"B+ Tree 引擎通過共用測試與 10 萬步隨機差分測試（不含 Scan）。",
+pg:"自我檢查：樹為什麼這麼矮？分隔 key 上推時葉節點和內部節點有什麼不同？pin 和 unpin 為什麼一定要成對？"},
+{n:15,t:"SCAN、迭代器與分頁查詢",s:"沿著葉節點鏈結做範圍查詢，順便搞懂 OFFSET 分頁為什麼慢。",
+c:"範圍掃描：先找到起點所在的葉節點，再沿兄弟指標往右走。|迭代器要記住目前在哪一頁的哪個位置，一次只 pin 一頁。|<code>OFFSET 100000</code> 必須真的走過 10 萬筆；用上一頁最後一個 key 當起點（keyset pagination）只要 O(log n)。",
+m:"實作 Seek、Next、Key、Value 的迭代器|實作 Scan(start, end)|實作 <code>ScanPage(after, limit)</code> 做 keyset 分頁",
+o:"實作反向迭代",
+ok:"隨機範圍查詢結果與 MemKV 完全一致；Scan 結束後 pin count 歸零。",
+pg:"建 100 萬筆資料，用 <code>EXPLAIN ANALYZE</code> 比較 <code>LIMIT 20 OFFSET 500000</code> 與 <code>WHERE id &gt; $last ORDER BY id LIMIT 20</code>。"},
+{n:16,hard:1,t:"刪除、合併與空間回收",s:"從葉節點刪除，節點太空就和兄弟合併，釋放的頁回到 free list。",
+c:"教科書版刪除要處理借位與合併，很複雜。|實務上常簡化：InnoDB 低於門檻才合併；PG 的 B-tree 不合併，只回收完全空的頁。|刪除也可能讓樹變矮：根只剩一個子節點時。",
+m:"實作葉節點刪除|節點少於 1/4 滿、且能和兄弟放進一頁時合併，並更新父節點|釋放的頁放回 free list|根只剩一個子節點時降低樹高",
+o:"實作從兄弟借 key（redistribute）",
+ok:"隨機插入、刪除各 10 萬次後 invariants 全過；刪光再插回，檔案不會變大。",
+pg:"查查 PG 的 B-tree 什麼時候會真正回收頁，以及 VACUUM 和索引膨脹（index bloat）的關係。"},
+{n:17,t:"效能實驗與當機實驗",s:"用數字比較兩個引擎，再親手把 B+ Tree 弄壞，看見 WAL 存在的理由。",
+c:"讀放大、寫放大、空間放大無法同時最小。|Log KV 寫入快、Scan 弱；B+ Tree 點查與範圍查詢強，隨機寫入慢。LSM-Tree 是兩者之間的另一條路。|一次分裂至少改 3 頁，只寫回其中一部分就當機，樹就壞了。",
+m:"benchmark 循序寫、隨機寫、點查、範圍查詢、重開時間、檔案大小，兩個引擎各跑一次|寫一個「寫了 N 頁就假裝當機」的故障注入 pager|在分裂途中觸發當機，重開後跑 checkInvariants",
+o:"調整 Buffer Pool 大小，畫出命中率與吞吐量的關係",
+ok:"有一張自己量出來的比較表，並能穩定重現「分裂中途當機導致樹損壞」。",
+pg:"面試題：為什麼 MySQL、PG 用 B+ Tree，而 RocksDB、Cassandra 用 LSM-Tree？"},
+{n:18,hard:1,t:"WAL 原理：先寫日誌，再改資料",s:"搞懂 WAL 的兩條規則，定好你的日誌格式。",
+c:"規則一：髒頁寫回磁碟前，描述它的 log 必須先落盤。|規則二：commit 回傳前，這個交易的 log 必須全部落盤。|LSN 是 log 裡的位置；每頁記錄 pageLSN，系統記錄 flushedLSN。|steal 需要 UNDO，no-force 需要 REDO。我們選 no-steal + no-force，只需要 REDO。|日誌記整頁映像（實體日誌）最簡單，也不怕寫一半的頁，和 PG 的 full_page_writes 同一個想法。",
+m:"重用第 2 天的紀錄編碼，定義 WAL 紀錄：LSN、txnID、type（PAGE_IMAGE、COMMIT、CHECKPOINT）、pageID、頁內容|實作 WAL writer：Append() 回傳 LSN，Flush(upTo)|實作 WAL reader，讀到第一筆壞紀錄為止",
+o:"讀 ARIES 論文第 1–3 節",
+ok:"WAL 寫入與讀回一致；殘缺的尾巴會被安全忽略。",
+pg:"執行 <code>SELECT pg_current_wal_lsn();</code>，做一次 UPDATE 後再查，看 LSN 前進了多少位元組。"},
+{n:19,hard:1,t:"把 WAL 接上 Buffer Pool",s:"每次修改都先記 log，並讓 Buffer Pool 遵守 WAL 規則。",
+c:"一次 Put 可能改多頁：把這些頁的映像都寫進 WAL，再寫一筆 COMMIT，fsync 一次。|每頁的 pageLSN 是最後一次修改它的 log 位置。|換出髒頁前，如果 pageLSN 大於 flushedLSN，就先 flush WAL。",
+m:"每次 Put、Delete 收集被修改的頁，依序寫 PAGE_IMAGE 和 COMMIT，fsync WAL 後才回傳|Buffer Pool 寫回前檢查 pageLSN 與 flushedLSN|未提交的修改不能被換出（no-steal）",
+o:"把第 5 天的 group commit 搬到 WAL 上",
+ok:"既有測試全部通過；加上「寫回前必須已 flush」的斷言後，隨機測試不會觸發。",
+pg:"讀 PG 文件的 Write-Ahead Logging 章節，找出 PG 怎麼描述你今天實作的規則。"},
+{n:20,hard:1,t:"當機復原：REDO 重放",s:"重開時讀 WAL，把已提交的修改重新套用到 data.db。",
+c:"分析：找出哪些交易有 COMMIT 紀錄。|REDO：依序寫回已提交交易的頁映像；頁上的 pageLSN 已經不小於紀錄的 LSN 就跳過，所以重做是冪等的。|沒有 COMMIT 的紀錄直接忽略：no-steal 保證它們沒碰過 data.db。",
+m:"實作 Recover()，在 Open() 時自動執行|把第 17 天的故障注入改成任意時間點當機，重開後 invariants 全過、已確認的寫入都在|復原本身被中斷後也要能重來",
+o:"在復原途中再注入一次當機",
+ok:"1,000 次隨機時間點當機，每次重開資料都正確，沒有遺失已確認的寫入。",
+pg:"面試題：PG 當機重啟時從 WAL 的哪裡開始重放？提示：明天的 checkpoint。"},
+{n:21,rv:1,t:"複習：持久性總整理",s:"比較第 1 週的 Log KV 復原和本週的 WAL 復原，順便補進度。",
+c:"Log KV 是「log 就是資料」；B+ Tree 是「log 用來保護資料」。|兩者都靠 CRC 偵測殘缺、循序寫入、用 fsync 定義「已確認」。",
+m:"補完前三天未完成的項目|在 NOTES.md 用自己的話寫出 WAL 兩條規則與 REDO 流程|確認所有引擎都通過共用測試與當機測試",
+o:"看 CMU 15-445 的 Logging 與 Recovery 講次",
+ok:"不看筆記，能在白板上畫出一次 Put 從記憶體到 WAL 再到 data.db 的時序。",
+pg:"自我檢查：commit 為什麼不需要把資料頁寫回磁碟？如果 WAL 和 data.db 只能 fsync 一個，該選哪個？"},
+{n:22,t:"Checkpoint 與寫一半的頁",s:"讓 WAL 不會無限長大，也讓復原有個起點。",
+c:"checkpoint：寫回所有髒頁並 fsync，再寫一筆 CHECKPOINT，之前的 WAL 就能刪掉。|torn page：8KB 的頁寫到一半斷電；整頁映像讓 REDO 能整頁蓋回來。|PG 在 checkpoint 後第一次修改某頁時記整頁映像，這就是 full_page_writes。",
+m:"實作 Checkpoint()：寫回全部髒頁 → fsync data.db → 寫 CHECKPOINT → fsync WAL → 截斷舊 WAL|Recover() 改成從最後一個 checkpoint 開始|每 N 筆寫入自動 checkpoint",
+o:"只在 checkpoint 後第一次修改某頁時記整頁，其餘記較小的紀錄",
+ok:"長時間寫入下 WAL 大小有上限；checkpoint 途中任一步當機，重開都正確。",
+pg:"執行 <code>CHECKPOINT;</code>，再用 <code>pg_waldump</code> 找出 WAL 裡的 FPI（full page image）紀錄。"},
+{n:23,t:"交易 API：Begin、Commit、Rollback",s:"讓多個 Put 變成一個不可分割的單位。",
+c:"ACID 各由誰負責：A 靠 WAL 的 COMMIT 紀錄、D 靠 fsync、I 靠鎖或 MVCC、C 靠應用程式與約束。|延遲寫入：修改先放在交易自己的 write set，Commit 時才一次套用到樹上並寫 WAL。|交易內的 Get 要先看自己的 write set（read-your-writes）。",
+m:"實作 Txn：Get、Put、Delete、Commit、Rollback|Commit 把 write set 當成一次原子操作寫進 WAL|測試：Commit 前當機，重開後一筆都不存在；Commit 後當機，全部都在",
+o:"在 REPL 加上 begin、commit、rollback",
+ok:"一個交易寫 100 個 key，任意時間點當機，重開後只會是全部或全無。",
+pg:"在 psql 開交易，執行 <code>SELECT txid_current();</code>，再用 pageinspect 看你改過那一列的 t_xmin。"},
+{n:24,t:"重現選課超賣：沒有鎖會發生什麼",s:"用你自己的引擎，親手做出面試題裡的 bug。",
+c:"check-then-act：先讀名額再寫回，兩個交易交錯時都會通過檢查。|lost update：兩人都讀到 29、都寫 30，少算一個人。|<code>go test -race</code> 抓的是記憶體層級的資料競爭，抓不到交易層級的競爭。",
+m:"寫選課模擬：<code>course:42</code> 存 enrolled 與 capacity，100 個 goroutine 同時讀名額、判斷、寫回並新增選課紀錄|統計最後人數，證明會超過 capacity|記錄交錯的時序",
+o:"用 <code>runtime.Gosched()</code> 放大競爭機率",
+ok:"能穩定重現超賣，並畫出兩個交易交錯的時間軸。",
+pg:"在 PG 開兩個 psql 視窗，手動重現「寫法 2：先 SELECT 再 UPDATE」的 lost update。"},
+{n:25,hard:1,t:"鎖管理器與兩階段鎖",s:"實作共享鎖、排他鎖與等待佇列，修好超賣。",
+c:"S 鎖可以共存，X 鎖互斥（相容矩陣）。|兩階段鎖：只加不放，提交或回滾時一次全部釋放（strict 2PL）。|GetForUpdate 就是 <code>SELECT … FOR UPDATE</code>：讀的時候直接拿 X 鎖。|S 鎖升級成 X 鎖會造成死結，明天處理。",
+m:"實作 LockManager：Lock(txn, key, mode)、UnlockAll(txn)，用 sync.Cond 或 channel 做等待佇列|Get 拿 S 鎖、Put 拿 X 鎖，新增 GetForUpdate|用 GetForUpdate 改寫第 24 天的模擬",
+o:"加入鎖等待逾時",
+ok:"1,000 個 goroutine 搶 30 個名額，剛好 30 人選上，跑 100 次都一樣。",
+pg:"視窗 A 執行 <code>SELECT * FROM courses WHERE id = 42 FOR UPDATE;</code>，視窗 B 做同樣的事會卡住；在視窗 C 查 <code>pg_locks</code> 與 <code>pg_blocking_pids()</code>。"},
+{n:26,t:"死結：偵測與預防",s:"讓兩個交易互相等待，再寫出能打破僵局的偵測器。",
+c:"wait-for graph 出現環就是死結。|處理方式：偵測後中止一個（PG 的做法）、逾時，或固定加鎖順序來預防。|兩人都先讀後寫時，S 鎖升級成 X 鎖是最常見的死結來源。",
+m:"維護 wait-for graph，等待前檢查是否形成環|形成環就中止較年輕的交易，回傳 ErrDeadlock|測試：兩個交易用相反順序鎖 A、B",
+o:"實作 wait-die 或 wound-wait，和偵測法比較",
+ok:"相反順序加鎖的測試跑 100 次，每次都在 100ms 內中止其中一個，另一個成功提交。",
+pg:"兩個 psql 視窗用相反順序更新兩門課，約 1 秒後看到 <code>deadlock detected</code>。面試題：一次選多門課要怎麼避免死結？"},
+{n:27,hard:1,t:"MVCC：讀不擋寫、寫不擋讀",s:"為每個 key 保存多個版本，讀取改用快照，不再需要拿鎖。",
+c:"版本鍵：<code>key + 反轉的 commitTS</code>，同一個 key 的版本在 B+ Tree 中相鄰，新的在前。|交易開始時取得快照時間戳，只看得到在那之前已提交的版本。|寫寫衝突時先提交者勝，後提交者中止：這就是 Snapshot Isolation，等同 PG 的 REPEATABLE READ。|舊版本要回收，這就是 PG 需要 VACUUM 的原因。",
+m:"用 Seek 實作「讀取不晚於快照的最新版本」|Commit 時配置 commitTS，檢查 write set 裡的 key 在快照之後是否被別人提交過|讀取不再拿 S 鎖",
+o:"實作版本回收：刪除所有活躍快照都看不到的舊版本",
+ok:"長時間的讀取交易執行時，寫入不會被擋，讀取看到的資料自始至終一致。",
+pg:"同一列更新兩次，用 pageinspect 看頁上的三個版本與它們的 t_xmin、t_xmax。"},
+{n:28,t:"隔離等級與 write skew",s:"找出 Snapshot Isolation 擋不住的異常，也就是寫法 3 的超賣。",
+c:"dirty read、non-repeatable read、phantom、lost update、write skew。|write skew：兩個交易讀同一組資料、寫不同的列，各自合法，合起來違反規則。|修法：把衝突實體化（鎖課程那一列），或用可序列化隔離（PG 的 SSI 追蹤讀寫依賴）。|InnoDB 用 next-key lock 鎖範圍來防 phantom。",
+m:"在 MVCC 引擎上重現寫法 3：Scan 數選課紀錄再插入新紀錄，證明會超賣|修法一：先對 <code>course:42</code> 做 GetForUpdate|做一張表：每種異常在 READ COMMITTED、REPEATABLE READ、SERIALIZABLE 下會不會發生",
+o:"修法二：記錄每個交易讀過的 key 範圍，提交時檢查有沒有人寫進去",
+ok:"能用自己的引擎重現 write skew，修好後 100 次模擬都不超賣。",
+pg:"在 PG 用 REPEATABLE READ 重現寫法 3 的超賣，改成 SERIALIZABLE 後看到 <code>could not serialize access due to read/write dependencies</code>。"},
+{n:29,t:"PostgreSQL 實驗室：一次看清三種寫法",s:"開三個 psql 視窗，把面試題的每個情境在真的 PG 上走一遍。",
+c:"READ COMMITTED 下，UPDATE 等到鎖之後會用新版本重新檢查 WHERE。|REPEATABLE READ 會回 could not serialize access due to concurrent update，所以程式要能重試。|列鎖寫在 xmax，等待者等的是對方的 transactionid 鎖。",
+m:"建 courses 與 enrollments 表，加上 <code>UNIQUE(student_id, course_id)</code>|在 READ COMMITTED 和 REPEATABLE READ 下各走一次寫法 1、2、3，記錄每個視窗看到什麼|等待時查 <code>pg_locks</code>，用 pageinspect 看被鎖那一列的 t_xmax|兩個交易同時插入同一組 (學生, 課程)，觀察 unique 檢查的等待",
+o:"用 Go 和 pgx 開 100 個連線搶名額，驗證三種寫法的結果",
+ok:"每個情境都有紀錄，而且你能在按下 Enter 前預測下一步會發生什麼。",
+pg:"這天本身就是 PG 對照：把看到的現象，對回你在第 25–28 天寫的程式碼。"},
+{n:30,t:"總結：你的面試答案與下一步",s:"用你的引擎和 PG 實驗結果，寫出屬於自己的答案。",
+c:"好答案的結構：先說看 SQL 怎麼寫，再講鎖住什麼、誰等誰、隔離等級的差異、應用層要做什麼。|能說「我自己實作過鎖管理器和 WAL」是很強的訊號。",
+m:"寫 README：架構圖、檔案格式、測試方法、benchmark 結果|寫面試答案的 30 秒版本與 3 分鐘版本|對著錄音模擬面試，回答下方的追問清單",
+o:"挑一個下一步：做 LSM-Tree 版本、加網路協定做成小型 Redis，或挑戰 CMU 15-445 的 BusTub 專案",
+ok:"不看筆記，能在 3 分鐘內講清楚兩人同時選同一堂課時，PG 從加鎖到回傳結果的每一步。",
+pg:"把本頁的面試題解答和你自己的答案逐句比較，補上你在實作中發現、這裡沒寫到的細節。"}
+];
+const K="minidb30-v1";
+const $=id=>document.getElementById(id);
+const ok1=n=>Number.isInteger(n)&&n>=1&&n<=30;
+let done=new Set();
+try{const v=JSON.parse(localStorage.getItem(K)||"[]");if(Array.isArray(v))done=new Set(v.filter(ok1))}catch(e){}
+const saveLocal=()=>{try{localStorage.setItem(K,JSON.stringify([...done]))}catch(e){}};
+const ul=s=>"<ul>"+s.split("|").map(x=>"<li>"+x+"</li>").join("")+"</ul>";
+const pad=n=>String(n).padStart(2,"0");
+const ht=d=>d.hard?82:d.rv?34:56;
+const day=d=>`<div class="dwrap" id="d${d.n}"><details class="day"><summary><span class="dn">D${pad(d.n)}</span><span class="dt">${d.t}${d.hard?'<span class="tag hard">較難</span>':""}${d.rv?'<span class="tag">複習日</span>':""}<small>${d.s}</small></span></summary><div class="db"><div><h4>概念</h4>${ul(d.c)}</div><div><h4>必做</h4>${ul(d.m)}<h4>選做</h4>${ul(d.o)}</div><div class="full"><p class="ok"><b>驗收：</b>${d.ok}</p><p><b>PG 對照：</b>${d.pg}</p></div></div></details><label class="chk" for="c${d.n}"><input type="checkbox" id="c${d.n}" data-n="${d.n}">完成</label></div>`;
+$("ticks").innerHTML=D.map(d=>`<button class="tick${d.rv?" rv":""}" type="button" role="listitem" data-n="${d.n}" aria-label="第 ${d.n} 天：${d.t}"><i style="height:${ht(d)}%"></i><span>${d.n}</span></button>`).join("");
+$("phases").innerHTML=W.map(w=>`<div class="ph" style="grid-column:span ${w.b-w.a+1}"><b>${w.p}</b>D${w.a}–${w.b}</div>`).join("");
+$("weeks").innerHTML=W.map(w=>`<section class="week" id="${w.id}"><h3>${w.n}　${w.t}<small>Day ${w.a}–${w.b}</small></h3>${D.filter(d=>d.n>=w.a&&d.n<=w.b).map(day).join("")}</section>`).join("");
+const cur=()=>D.find(d=>!done.has(d.n))||D[D.length-1];
+const render=()=>{
+  const c=cur(),all=done.size>=30;
+  document.querySelectorAll(".tick").forEach(b=>{const n=+b.dataset.n;b.classList.toggle("done",done.has(n));b.classList.toggle("cur",!all&&n===c.n)});
+  D.forEach(d=>{$("d"+d.n).classList.toggle("done",done.has(d.n));$("c"+d.n).checked=done.has(d.n)});
+  $("bigDay").innerHTML=all?"完成<small> / 30</small>":"Day "+c.n+"<small> / 30</small>";
+  $("nowTitle").textContent=all?"30 天全部完成，去面試吧":c.t;
+  $("pct").textContent="完成 "+done.size+" / 30";
+};
+const smooth=()=>matchMedia("(prefers-reduced-motion: reduce)").matches?"auto":"smooth";
+const openDay=n=>{const w=$("d"+n);if(!w)return;w.querySelector("details").open=true;w.scrollIntoView({behavior:smooth(),block:"start"})};
+let store=null;
+const push=(n,v)=>{if(!store)return;try{Promise.resolve(store.db.doc(store.base+"/day"+pad(n)).set({day:n,done:v,at:Date.now()})).catch(()=>{})}catch(e){}};
+$("ticks").addEventListener("click",e=>{const b=e.target.closest(".tick");if(b)openDay(+b.dataset.n)});
+$("goNow").addEventListener("click",()=>openDay(cur().n));
+$("goInterview").addEventListener("click",()=>$("interview").scrollIntoView({behavior:smooth()}));
+$("weeks").addEventListener("change",e=>{const t=e.target;if(!t.matches("input[data-n]"))return;const n=+t.dataset.n;if(t.checked)done.add(n);else done.delete(n);saveLocal();render();push(n,t.checked)});
+document.addEventListener("click",e=>{const b=e.target.closest("[data-copy]");if(!b)return;const txt=$(b.dataset.copy).textContent,old=b.textContent;const back=m=>{b.textContent=m;setTimeout(()=>{b.textContent=old},1500)};Promise.resolve().then(()=>navigator.clipboard.writeText(txt)).then(()=>back("已複製"),()=>back("無法複製"))});
+render();
+$("d"+cur().n).querySelector("details").open=true;
+if(/^#d\d+$/.test(location.hash))openDay(+location.hash.slice(2));
+(async()=>{try{
+  if(!window.claude||!window.claude.use)return;
+  const db=await window.claude.use("db"),user=await window.claude.use("user");
+  if(!db||!user)return;
+  const id=await user.id();if(!id)return;
+  const base="data/users/"+id;
+  const snap=await Promise.race([db.collection(base).get(),new Promise((_,r)=>setTimeout(()=>r(new Error("timeout")),10000))]);
+  store={db,base};
+  for(const s of snap.docs){const v=s.data()||{};if(ok1(v.day)){if(v.done)done.add(v.day);else done.delete(v.day)}}
+  saveLocal();render();
+  $("saveNote").textContent="進度已同步到你的帳號，換裝置也看得到。";
+}catch(e){}})();
+}
+</script>
+</body>
+</html>
