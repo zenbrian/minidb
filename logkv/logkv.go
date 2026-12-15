@@ -1,6 +1,7 @@
 package logkv
 
 import (
+	"errors"
 	"os"
 
 	"minidb"
@@ -15,22 +16,31 @@ type LogKV struct {
 // 先讓編譯器確認方法都齊了；尚未實作的方法暫時回傳 errTODO。
 var _ minidb.KV = (*LogKV)(nil)
 
+var ErrTooLarge = errors.New("logkv: key or value too large")
+
 // Open 開啟（或建立）path 這個資料檔。
 func Open(path string) (*LogKV, error) {
 	// TODO(Day 2 步驟 4)：用 os.OpenFile 開檔（見教學 3.5 節）
-	return nil, errTODO
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	return &LogKV{f: f}, nil
 }
 
 // Put 把一筆 PUT 紀錄追加到檔尾。
 func (db *LogKV) Put(key, value []byte) error {
-	// TODO(Day 2 步驟 4)：Encode 後寫入 db.f
-	return errTODO
+	if len(key) > MaxKeySize || len(value) > MaxValueSize {
+		return ErrTooLarge
+	}
+	b := Encode(Record{Type: TypePut, Key: key, Value: value})
+	_, err := db.f.Write(b)
+	return err
 }
 
 // Close 關閉檔案。
 func (db *LogKV) Close() error {
-	// TODO(Day 2 步驟 4)
-	return errTODO
+	return db.f.Close()
 }
 
 // Get：Day 3 再做。
