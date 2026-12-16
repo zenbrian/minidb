@@ -44,15 +44,53 @@ func TestGetByScan(t *testing.T) {
 func TestGetIndexed(t *testing.T) {
 	// TODO(步驟 3)：和 TestGetByScan 一樣的情境，改呼叫 db.Get。
 	// 再加一個：Put 一個空 value，Get 要成功且長度為 0。
-	t.Skip("TODO")
+	db, _ := openTemp(t)
+	for _, kv := range [][2]string{{"a", "1"}, {"b", "2"}, {"a", "3"}} {
+		if err := db.Put([]byte(kv[0]), []byte(kv[1])); err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+	}
+	for k, want := range map[string]string{"a": "3", "b": "2"} {
+		got, err := db.Get([]byte(k))
+		if err != nil || string(got) != want {
+			t.Fatalf("Get(%q) = %q, %v；預期 %q", k, got, err, want)
+		}
+	}
+	if _, err := db.Get([]byte("zzz")); !errors.Is(err, minidb.ErrNotFound) {
+		t.Fatalf("Get(zzz) err = %v，預期 ErrNotFound", err)
+	}
+	// 3. 空 value 要成功且長度為 0
+	if err := db.Put([]byte("empty"), []byte{}); err != nil {
+		t.Fatalf("Put(empty): %v", err)
+	}
+	got, err := db.Get([]byte("empty"))
+	if err != nil || len(got) != 0 {
+		t.Fatalf("Get(empty) = %q, %v；預期空 slice", got, err)
+	}
 }
 
 func TestGetMatchesScan(t *testing.T) {
 	// TODO(步驟 4)：差分測試（Day 1 提過的想法）
+	db, _ := openTemp(t)
 	//   1. 用迴圈 Put 2000 次，key 從 "k0"~"k99" 裡挑（i%100 或 math/rand），
 	//      value 用 fmt.Sprintf("v%d", i)，所以同一個 key 會被覆寫很多次
+	for i := 0; i < 2000; i++ {
+		k := []byte(fmt.Sprintf("k%d", i%100))
+		v := []byte(fmt.Sprintf("v%d", i))
+		if err := db.Put(k, v); err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+	}
+
 	//   2. 對 k0~k99 每一個 key，Get 和 getByScan 的結果必須一樣
-	t.Skip("TODO")
+	for i := 0; i < 100; i++ {
+		k := []byte(fmt.Sprintf("k%d", i))
+		gotIndex, err1 := db.Get(k)
+		gotScan, err2 := db.getByScan(k)
+		if err1 != nil || err2 != nil || string(gotIndex) != string(gotScan) {
+			t.Fatalf("key %q: Get=(%q, %v), getByScan=(%q, %v)", k, gotIndex, err1, gotScan, err2)
+		}
+	}
 }
 
 // 這個測試現在會失敗，所以先跳過：重開之後記憶體裡的索引是空的。
@@ -103,5 +141,11 @@ func BenchmarkGetIndex(b *testing.B) {
 
 func BenchmarkGetScan(b *testing.B) {
 	// TODO(步驟 5)：照 BenchmarkGetIndex 寫，改呼叫 db.getByScan。
-	b.Skip("TODO")
+	db := fillDB(b, benchKeys)
+	key := []byte(fmt.Sprintf("key%08d", benchKeys/2)) // 查中間那一個
+	for b.Loop() {
+		if _, err := db.getByScan(key); err != nil {
+			b.Fatal(err)
+		}
+	}
 }

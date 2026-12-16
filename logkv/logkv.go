@@ -1,9 +1,12 @@
 package logkv
 
 import (
+	"bytes"
 	"errors"
+	"io"
 	"os"
 
+	"bufio"
 	"minidb"
 )
 
@@ -12,7 +15,13 @@ import (
 type LogKV struct {
 	f *os.File
 	// TODO(Day 3 步驟 1)：size int64，目前檔案大小（也就是下一筆紀錄的 offset）
+	size int64
 	// TODO(Day 3 步驟 3)：index map[string]entry，key → 紀錄在檔案的位置
+	index map[string]entry
+}
+type entry struct {
+	off  int64 // 紀錄從檔案的第幾個位元組開始
+	size int   // 整筆紀錄（含 header）有幾個位元組
 }
 
 // TODO(Day 3 步驟 3)：定義 entry，記錄一筆紀錄的 off（int64）與 size（int），見 docs/day03.md 1.2 節
@@ -26,11 +35,20 @@ var ErrTooLarge = errors.New("logkv: key or value too large")
 func Open(path string) (*LogKV, error) {
 	// TODO(Day 3 步驟 1)：今天要讀檔，O_WRONLY 要改成 O_RDWR（見 docs/day03.md 2.1 節）；
 	//   並用 f.Stat().Size() 設定 size。步驟 3 再把 index make 出來。
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o644)
 	if err != nil {
 		return nil, err
 	}
-	return &LogKV{f: f}, nil
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return &LogKV{
+		f:     f,
+		size:  info.Size(),
+		index: make(map[string]entry),
+	}, nil
 }
 
 // Put 把一筆 PUT 紀錄追加到檔尾。
@@ -40,8 +58,12 @@ func (db *LogKV) Put(key, value []byte) error {
 	}
 	b := Encode(Record{Type: TypePut, Key: key, Value: value})
 	// TODO(Day 3 步驟 3)：寫入成功之後，記錄 index[key] = entry{off: size, ...}，再更新 size（提示 2）
-	_, err := db.f.Write(b)
-	return err
+	if _, err := db.f.Write(b); err != nil {
+		return err
+	}
+	db.index[string(key)] = entry{off: db.size, size: len(b)}
+	db.size += int64(len(b))
+	return nil
 }
 
 // Close 關閉檔案。
@@ -52,15 +74,48 @@ func (db *LogKV) Close() error {
 // Get 用索引直接跳到紀錄所在位置讀取。找不到回傳 minidb.ErrNotFound。
 func (db *LogKV) Get(key []byte) ([]byte, error) {
 	// TODO(Day 3 步驟 3)：查 index → ReadAt（2.2 節）→ Decode → 確認 key 相同（提示 3）→ 回傳 Value
-	return nil, errTODO
+	e, ok := db.index[string(key)]
+	if !ok {
+		return nil, minidb.ErrNotFound
+	}
+	buf := make([]byte, e.size)
+	if _, err := db.f.ReadAt(buf, e.off); err != nil {
+		return nil, err
+	}
+	rec, err := Decode(bytes.NewReader(buf))
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(rec.Key, key) {
+		return nil, ErrCorrupt
+	}
+	return rec.Value, nil
 }
 
 // getByScan 從檔案開頭掃到結尾，回傳 key 最後一次出現的值（最後一筆算數）。
 // 慢，但一定對：拿來檢查 Get，第 4 天重開時重建索引也會用到同樣的迴圈。
 func (db *LogKV) getByScan(key []byte) ([]byte, error) {
-	// TODO(Day 3 步驟 2)：io.NewSectionReader(db.f, 0, db.size) 從頭 Decode 到 io.EOF（2.3 節、提示 1）
-	//   步驟 5 再用 bufio.NewReader 包起來，比較 benchmark
-	return nil, errTODO
+	// 步驟 5 再用 bufio.NewReader 包起來，比較 benchmark
+	r := bufio.NewReader(io.NewSectionReader(db.f, 0, db.size))
+	var val []byte
+	found := false
+	for {
+		rec, err := Decode(r)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		if bytes.Equal(rec.Key, key) {
+			val = rec.Value
+			found = true
+		}
+	}
+	if !found {
+		return nil, minidb.ErrNotFound
+	}
+	return val, nil
 }
 
 // Delete：Day 4 再做。
