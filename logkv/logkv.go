@@ -32,6 +32,12 @@ var _ minidb.KV = (*LogKV)(nil)
 var ErrTooLarge = errors.New("logkv: key or value too large")
 
 // Open 開啟（或建立）path 這個資料檔。
+//
+// TODO(Day 4 步驟 3)：重開時要重建索引、截掉殘缺的尾巴（docs/day04.md 2.1 節）
+//  1. load(path)：唯讀開檔，從頭 Decode，建出 index 並算出有效長度 valid（提示 3、4）
+//  2. 檔案比 valid 長 → os.Truncate(path, valid)
+//  3. 再用 O_APPEND 開檔，size = valid
+//  ⚠️ Windows 上 O_APPEND 開的檔案不能 f.Truncate，所以截斷要在第 3 步之前。
 func Open(path string) (*LogKV, error) {
 	// TODO(Day 3 步驟 1)：今天要讀檔，O_WRONLY 要改成 O_RDWR（見 docs/day03.md 2.1 節）；
 	//   並用 f.Stat().Size() 設定 size。步驟 3 再把 index make 出來。
@@ -107,6 +113,7 @@ func (db *LogKV) getByScan(key []byte) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
+		// TODO(Day 4 步驟 2)：最後一筆是墓碑的話，要算「沒找到」（提示 2）
 		if bytes.Equal(rec.Key, key) {
 			val = rec.Value
 			found = true
@@ -118,8 +125,11 @@ func (db *LogKV) getByScan(key []byte) ([]byte, error) {
 	return val, nil
 }
 
-// Delete：Day 4 再做。
-func (db *LogKV) Delete(key []byte) error { return errTODO }
+// Delete 寫一筆墓碑（TypeDelete）。刪除不存在的 key 回傳 nil，而且什麼都不寫。
+func (db *LogKV) Delete(key []byte) error {
+	// TODO(Day 4 步驟 1)：不在索引裡就 return nil → 寫墓碑 → 成功後從索引刪除並更新 size
+	return errTODO
+}
 
 // Scan：Day 6 再做。
 func (db *LogKV) Scan(start, end []byte) (minidb.Iterator, error) { return nil, errTODO }
