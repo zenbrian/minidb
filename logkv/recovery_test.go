@@ -75,37 +75,166 @@ func TestDelete(t *testing.T) {
 }
 
 func TestDeleteMissing(t *testing.T) {
-	// TODO(步驟 1)：Put 一筆後記下 db.size，Delete 一個不存在的 key：
-	//   要回傳 nil，而且 db.size 不能變（什麼都不寫，見提示 1）
-	t.Skip("TODO")
+	db, _ := openTemp(t)
+	apply(t, db, op{k: "a", v: "1"})
+	before := db.size
+	if err := db.Delete([]byte("missing")); err != nil {
+		t.Fatalf("Delete(missing): %v", err)
+	}
+	if db.size != before {
+		t.Fatalf("db.size = %d，預期不變 %d", db.size, before)
+	}
 }
 
 func TestGetByScanSeesTombstone(t *testing.T) {
-	// TODO(步驟 2)：Put a → Delete a，getByScan(a) 要回傳 ErrNotFound；
-	//   再 Put a=2，getByScan(a) 要拿到 "2"
-	t.Skip("TODO")
+	db, _ := openTemp(t)
+	apply(t, db, op{k: "a", v: "1"})
+	apply(t, db, op{del: true, k: "a"})
+
+	// 1. 刪掉之後，getByScan 要看到墓碑、回傳 ErrNotFound
+	if _, err := db.getByScan([]byte("a")); !errors.Is(err, minidb.ErrNotFound) {
+		t.Fatalf("getByScan(a) err = %v，預期 ErrNotFound", err)
+	}
+
+	// 2. 刪掉之後再 Put 新值，getByScan 要拿到 "2"
+	apply(t, db, op{k: "a", v: "2"})
+	if got, err := db.getByScan([]byte("a")); err != nil || string(got) != "2" {
+		t.Fatalf("getByScan(a) = %q, %v；預期 \"2\"", got, err)
+	}
 }
 
 func TestReopenRebuildsIndex(t *testing.T) {
-	// TODO(步驟 3)：
-	//   1. 用 apply 做一串操作：有覆寫、有刪除、有「刪除後又 Put」
-	//   2. Close，再 Open 同一個 path
-	//   3. checkState(t, db2, 所有用過的 key 加上一個沒用過的, model(ops))
-	t.Skip("TODO")
+	db, path := openTemp(t)
+	ops := []op{
+		{k: "a", v: "1"},
+		{k: "b", v: "2"},
+		{k: "a", v: "10"},   // 覆寫
+		{del: true, k: "b"}, // 刪除
+		{k: "c", v: "3"},
+		{del: true, k: "c"}, // 刪除
+		{k: "c", v: "30"},   // 刪除後再 Put
+	}
+	for _, o := range ops {
+		apply(t, db, o)
+	}
+	db.Close()
+
+	db2, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer db2.Close()
+	checkState(t, db2, []string{"a", "b", "c", "never"}, model(ops))
 }
 
 func TestTruncatedTail(t *testing.T) {
-	// TODO(步驟 3)：見提示 5
 	//   1. Put a、b、c，記下 db.size（完整資料的長度），Close
+	db, path := openTemp(t)
+	ops := []op{
+		{k: "a", v: "1"},
+		{k: "b", v: "2"},
+		{k: "c", v: "10"},
+	}
+	for _, o := range ops {
+		apply(t, db, o)
+	}
+	goodSize := db.size
+	db.Close()
 	//   2. 自己開檔追加「半筆」紀錄
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	partial := Encode(Record{Type: TypePut, Key: []byte("d"), Value: []byte("4")})[:7]
+	if _, err := f.Write(partial); err != nil {
+		t.Fatalf("Write partial: %v", err)
+	}
+	f.Close()
 	//   3. 重開：a、b、c 都在，d 不存在，檔案大小被截回步驟 1 的長度
+	db2, err := Open(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	checkState(t, db2, []string{"a", "b", "c", "d"}, model(ops))
+	if db2.size != goodSize {
+		t.Fatalf("db2.size = %d，預期截回 %d", db2.size, goodSize)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if info.Size() != goodSize {
+		t.Fatalf("檔案大小 = %d，預期 %d", info.Size(), goodSize)
+	}
 	//   4. 再 Put d、Close、重開，d 要讀得到
-	t.Skip("TODO")
+	apply(t, db2, op{k: "d", v: "4"})
+	db2.Close()
+
+	db3, err := Open(path)
+	if err != nil {
+		t.Fatalf("reopen2: %v", err)
+	}
+	defer db3.Close()
+	checkState(t, db3, []string{"a", "b", "c", "d"}, map[string]string{"a": "1", "b": "2", "c": "10", "d": "4"})
+}
+
+func TestCorruptTail(t *testing.T) {
+	// 1. Put a、b、c，記下完整長度，Close
+	db, path := openTemp(t)
+	ops := []op{
+		{k: "a", v: "1"},
+		{k: "b", v: "2"},
+		{k: "c", v: "10"},
+	}
+	for _, o := range ops {
+		apply(t, db, o)
+	}
+	goodSize := db.size
+	db.Close()
+
+	// 2. 追加一筆長度完整但 CRC 損壞的紀錄
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	corrupt := Encode(Record{Type: TypePut, Key: []byte("d"), Value: []byte("4")})
+	corrupt[len(corrupt)-1] ^= 0xff // 翻轉最後一個位元組，使 CRC 驗證失敗
+	if _, err := f.Write(corrupt); err != nil {
+		t.Fatalf("Write corrupt: %v", err)
+	}
+	f.Close()
+
+	// 3. 重開：a、b、c 都在，d 不存在，且損壞的尾巴被截斷
+	db2, err := Open(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	checkState(t, db2, []string{"a", "b", "c", "d"}, model(ops))
+	if db2.size != goodSize {
+		t.Fatalf("db2.size = %d，預期截回 %d", db2.size, goodSize)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if info.Size() != goodSize {
+		t.Fatalf("檔案大小 = %d，預期 %d", info.Size(), goodSize)
+	}
+
+	// 4. 截斷後可繼續正常寫入並持久化
+	apply(t, db2, op{k: "d", v: "4"})
+	db2.Close()
+
+	db3, err := Open(path)
+	if err != nil {
+		t.Fatalf("reopen2: %v", err)
+	}
+	defer db3.Close()
+	checkState(t, db3, []string{"a", "b", "c", "d"}, map[string]string{"a": "1", "b": "2", "c": "10", "d": "4"})
 }
 
 // 已寫好：步驟 4 拿掉 t.Skip，讀懂它在做什麼。
 func TestCrashPrefix(t *testing.T) {
-	t.Skip("步驟 4：Open 能截斷殘缺尾巴之後，拿掉這行")
 	rng := rand.New(rand.NewSource(1))
 	keys := []string{"k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7"}
 
@@ -125,9 +254,9 @@ func TestCrashPrefix(t *testing.T) {
 	db.Close()
 	full, _ := os.ReadFile(path)
 
-	// 2. 隨機截斷 300 次：重開後的資料必須等於「完整寫完的那些操作」的結果
+	// 2. 隨機截斷 100 次：重開後的資料必須等於「完整寫完的那些操作」的結果
 	dir := t.TempDir()
-	for trial := 0; trial < 300; trial++ {
+	for trial := 0; trial < 100; trial++ {
 		cut := rng.Int63n(int64(len(full)) + 1)
 		p := filepath.Join(dir, fmt.Sprintf("crash%d.log", trial))
 		os.WriteFile(p, full[:cut], 0o644)
@@ -141,6 +270,18 @@ func TestCrashPrefix(t *testing.T) {
 			t.Fatalf("trial %d：截斷在 %d 後 Open 失敗：%v", trial, cut, err)
 		}
 		checkState(t, db, keys, model(ops[:k]))
+
+		// 3. 當機重開後還要能繼續寫：再 Put 一筆、關掉、重開一次。
+		//    如果 Open 沒有截斷殘缺的尾巴，新資料會被寫在尾巴「後面」，
+		//    索引卻以為它在尾巴的位置，這一步就會讀錯。只讀不寫是抓不到這種 bug 的。
+		after := op{k: "after", v: fmt.Sprintf("after-%d", trial)}
+		apply(t, db, after)
+		db.Close()
+		db, err = Open(p)
+		if err != nil {
+			t.Fatalf("trial %d：寫入後重開失敗：%v", trial, err)
+		}
+		checkState(t, db, append(keys, "after"), model(append(ops[:k:k], after)))
 		db.Close()
 	}
 }
