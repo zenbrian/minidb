@@ -12,3 +12,15 @@
   - Windows 上用 `O_APPEND` 開啟的檔案不能呼叫 `f.Truncate`，必須先唯讀掃描完、關檔、用 `os.Truncate(path, valid)` 截斷，最後再用 `O_APPEND` 開啟。
 - **還不懂／待探索**：`Put` 回傳成功但尚未 `fsync` 落盤就斷電的持久性保證（Day 5），以及如何回收舊資料與墓碑佔用的磁碟空間（Day 6 compaction）。
 
+
+## Day 5
+- **做了什麼**：替 `LogKV` 加上 `mu`（保護 `index`、`size`、寫檔、關閉狀態）與 `syncMu`（保護 `synced`、`syncs` 與 `fsync` 序列化），實作 `SyncNever` / `SyncAlways` / `SyncInterval` 三種持久性模式、Group Commit（`syncTo`）、背景定時同步 goroutine（`background`）與可重複呼叫的安全 `Close`，並補齊併發與持久性測試與 benchmark。
+- **學到什麼**：
+  - `Write()` 回傳時資料只進了作業系統 page cache，真正落盤必須呼叫 `fsync`（`f.Sync()`），但單次 `fsync` 約 2.5ms，比不 `fsync` 慢約 900 倍。
+  - 絕不能拿著 `mu` 做 `fsync`：先放掉 `mu` 讓其他請求繼續寫進 page cache 並記下 `end`，再用 `syncTo(end)` 搭配 `synced` 水位線實現 Group Commit（且 `target := db.size` 一定要在 `f.Sync()` 之前讀取）。
+  - `Close` 必須用 `closed` 防重複關閉 channel（避免 `panic: close of closed channel`），並先 `close(stop)` + `wg.Wait()` 等背景 goroutine 停止後再做最後一次 `syncTo` 與關檔。
+- **Benchmark 數據（2s）**：
+  - `BenchmarkPutNever`：`2,722 ns/op`（約 36.7 萬筆/秒）
+  - `BenchmarkPutAlways`（單執行緒）：`2,479,778 ns/op`（約 403 筆/秒，1.0 syncs/op）
+  - `BenchmarkPutAlwaysParallel`（16 併發 + Group Commit）：`321,108 ns/op`（約 3,114 筆/秒，`0.1064 syncs/op`，每次 fsync 平均載約 9.4 筆，快了 7.7 倍）
+- **還不懂／待探索**：Windows 上用第二個檔案 handle 專做 `Sync` 的效能提升（Day 5 加分挑戰），以及檔案不斷長大後的 `Scan` 與 compaction（Day 6）。

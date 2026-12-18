@@ -135,30 +135,49 @@ func load(path string) (map[string]entry, int64, error) {
 }
 
 // Put 把一筆 PUT 紀錄追加到檔尾。
-// TODO(Day 5 步驟 1)：寫檔、改 index、改 size 都要在 db.mu 裡面（出錯 return 前也要 Unlock）
-// TODO(Day 5 步驟 2、3)：SyncAlways 時，先記下 end := db.size、放掉 mu，再 return db.syncTo(end)
 func (db *LogKV) Put(key, value []byte) error {
 	if len(key) > MaxKeySize || len(value) > MaxValueSize {
 		return ErrTooLarge
 	}
 	b := Encode(Record{Type: TypePut, Key: key, Value: value})
+	db.mu.Lock()
 	if _, err := db.f.Write(b); err != nil {
+		db.mu.Unlock()
 		return err
 	}
 	db.index[string(key)] = entry{off: db.size, size: len(b)}
 	db.size += int64(len(b))
+	end := db.size
+	db.mu.Unlock()
+	if db.opts.Sync == SyncAlways {
+		return db.syncTo(end)
+	}
 	return nil
 }
 
-// Close 關閉檔案。要能安全地呼叫兩次：舊的測試會自己 Close，openTemp 的 Cleanup 又會再 Close 一次。
+// Close 關閉檔案。可安全地重複呼叫多次。
 func (db *LogKV) Close() error {
-	// TODO(Day 5 步驟 4)，順序很重要（docs/day05.md 2.4 節）：
-	//   1. 在 mu 裡檢查 closed：已經關過就 return nil；沒關過就設成 true，順便記下 end := db.size
-	//   2. close(db.stop)，再 db.wg.Wait() 等背景 goroutine 真的停下來
-	//      （close 一個已經 close 過的 channel 會 panic，所以第 1 步一定要先做）
-	//   3. 不是 SyncNever 的話，最後 db.syncTo(end) 一次，別讓最後一段資料掉了
-	//   4. 關檔
-	return db.f.Close()
+	db.mu.Lock()
+	if db.closed {
+		db.mu.Unlock()
+		return nil
+	}
+	db.closed = true
+	end := db.size
+	db.mu.Unlock()
+
+	close(db.stop)
+	db.wg.Wait()
+
+	var syncErr error
+	if db.opts.Sync != SyncNever {
+		syncErr = db.syncTo(end)
+	}
+	closeErr := db.f.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
 }
 
 // syncCount 回傳目前做過幾次 fsync（給測試用）。
@@ -171,27 +190,45 @@ func (db *LogKV) syncCount() int {
 // syncTo 確保檔案 [0, end) 這段已經在磁碟上。這就是 group commit（docs/day05.md 1.3 節）：
 // 如果別人的 fsync 已經涵蓋到 end，就不用再 fsync 一次。
 func (db *LogKV) syncTo(end int64) error {
-	// TODO(Day 5 步驟 2)：先寫最簡單的版本：拿 syncMu → db.f.Sync() → syncs++
-	// TODO(Day 5 步驟 3)：改成 group commit：
-	//   1. 拿 syncMu
-	//   2. synced >= end 的話，別人已經幫你 fsync 過了，直接 return nil
-	//   3. 短暫拿 mu 讀 target := db.size（一定要在 fsync「之前」讀，為什麼？見 1.3 節）
-	//   4. db.f.Sync()，成功後 syncs++、synced = target
-	return errTODO
+	db.syncMu.Lock()
+	defer db.syncMu.Unlock()
+	if db.synced >= end {
+		return nil // 搭到別人的車了，直接回傳！
+	}
+	db.mu.Lock()
+	target := db.size // 一定要在 fsync「之前」讀！
+	db.mu.Unlock()
+	if err := db.f.Sync(); err != nil {
+		return err
+	}
+	db.syncs++
+	db.synced = target
+	return nil
 }
 
 // background 是 SyncInterval 的背景 goroutine：每隔 opts.Interval fsync 一次，收到 stop 就結束。
 func (db *LogKV) background() {
 	defer db.wg.Done()
-	// TODO(Day 5 步驟 4)：time.NewTicker + for/select（docs/day05.md 2.4 節）
-	//   收到 <-db.stop 就 return；收到 <-ticker.C 就在 mu 裡讀 db.size，再呼叫 db.syncTo
-	<-db.stop // 寫好上面之後刪掉這行（它只是讓背景 goroutine 在 Close 時能結束）
+	ticker := time.NewTicker(db.opts.Interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-db.stop:
+			return
+		case <-ticker.C:
+			db.mu.Lock()
+			end := db.size
+			db.mu.Unlock()
+			_ = db.syncTo(end)
+		}
+	}
 }
 
 // Get 用索引直接跳到紀錄所在位置讀取。找不到回傳 minidb.ErrNotFound。
-// TODO(Day 5 步驟 1)：Get 只讀，但也要拿 mu（別人可能正在改 index）
 func (db *LogKV) Get(key []byte) ([]byte, error) {
+	db.mu.Lock()
 	e, ok := db.index[string(key)]
+	db.mu.Unlock()
 	if !ok {
 		return nil, minidb.ErrNotFound
 	}
@@ -211,9 +248,11 @@ func (db *LogKV) Get(key []byte) ([]byte, error) {
 
 // getByScan 從檔案開頭掃到結尾，回傳 key 最後一次出現的值（最後一筆算數）。
 // 慢，但一定對：拿來檢查 Get，第 4 天重開時重建索引也會用到同樣的迴圈。
-// TODO(Day 5 步驟 1)：它會讀 db.size，也要拿 mu
 func (db *LogKV) getByScan(key []byte) ([]byte, error) {
-	r := bufio.NewReader(io.NewSectionReader(db.f, 0, db.size))
+	db.mu.Lock()
+	size := db.size
+	db.mu.Unlock()
+	r := bufio.NewReader(io.NewSectionReader(db.f, 0, size))
 	var val []byte
 	found := false
 	for {
@@ -236,19 +275,24 @@ func (db *LogKV) getByScan(key []byte) ([]byte, error) {
 }
 
 // Delete 寫一筆墓碑（TypeDelete）。刪除不存在的 key 回傳 nil，而且什麼都不寫。
-// TODO(Day 5 步驟 1、3)：和 Put 一樣加鎖，SyncAlways 時也要 syncTo
 func (db *LogKV) Delete(key []byte) error {
+	b := Encode(Record{Type: TypeDelete, Key: key})
+	db.mu.Lock()
 	if _, ok := db.index[string(key)]; !ok {
+		db.mu.Unlock()
 		return nil
 	}
-	b := Encode(Record{Type: TypeDelete, Key: key})
 	if _, err := db.f.Write(b); err != nil {
+		db.mu.Unlock()
 		return err
 	}
 	delete(db.index, string(key))
-
 	db.size += int64(len(b))
-
+	end := db.size
+	db.mu.Unlock()
+	if db.opts.Sync == SyncAlways {
+		return db.syncTo(end)
+	}
 	return nil
 }
 

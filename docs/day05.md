@@ -242,6 +242,12 @@ go test ./logkv -run xxx -bench Put -benchtime 2s
 
 寫 `TestGroupCommit`，再寫 `BenchmarkPutAlwaysParallel`（照著註解，用 `b.RunParallel`）。比較 `syncs/op`。
 
+> **更正（第 5 天檢查時發現）**：一開始的 `TestGroupCommit` 要求「16 個人同時寫，fsync 次數一定要少於 800」，在 Windows 上大約每 10 次會失敗 1 次。能不能共乘要看 goroutine 的時機，這種測試叫 **flaky test**（不穩定的測試），不應該留著。現在改成兩個：
+> - `TestGroupCommit`：用 `SyncNever` 寫三筆，自己呼叫 `syncTo`，檢查「後面那筆 fsync 之後，前兩筆不會再 fsync」。不靠時機，每次結果都一樣。
+> - `TestGroupCommitConcurrent`：16 個人同時寫，只用 `t.Logf` 印出省了幾次，不拿來判斷成敗。
+>
+> 教訓：**測試的結果不能取決於 goroutine 剛好怎麼排**。要測邏輯，就把邏輯單獨拿出來，用固定的順序呼叫。
+
 ### 步驟 4（45 分鐘）：SyncInterval 與 Close
 
 照 2.4 節寫 `background` 和 `Close`（別忘了第 0 步）。寫 `TestSyncInterval`。
@@ -321,13 +327,13 @@ for db.syncCount() == 0 {
 </details>
 
 <details>
-<summary>提示 5：TestGroupCommit 的 fsync 次數只少了一點點？</summary>
+<summary>提示 5：TestGroupCommitConcurrent 的 fsync 次數只少了一點點？</summary>
 
 我在你的電腦上跑參考解：800 次寫入，fsync 大約 670 到 770 次，省得不多。可是 benchmark 的 `syncs/op` 是 0.2，代表一次 fsync 平均載了 5 筆。為什麼測試裡效果比較差？
 
 我追查的結果：**Windows 對同一個檔案代號（handle）的 I/O 是一個一個排隊做的**。fsync 進行的那 2ms 裡，其他 goroutine 的 `Write` 也被卡住，寫不進去，所以每班車能載的人就少了。
 
-這就是下面加分挑戰的由來。測試只要求「fsync 次數少於寫入次數」，這樣就算過關。
+這就是下面加分挑戰的由來，也是 `TestGroupCommitConcurrent` 只印數字、不判斷成敗的原因。
 
 </details>
 
