@@ -21,20 +21,62 @@ func TestSuite(t *testing.T) {
 }
 
 func TestCompactShrinks(t *testing.T) {
-	// TODO(步驟 3)：
-	//   1. openTemp 開 db。10 個 key（k0..k9）各覆寫 100 次，第 round 次的值是 fmt.Sprintf("v%03d", round)，
-	//      最後 Delete k9
-	//   2. 再 openTemp 開一個 ref，只把 k0..k8 各 Put 一次 "v099"：ref.size 就是「一份」的大小
-	//   3. 記下 before := db.size，呼叫 db.Compact()
-	//   4. t.Logf 印出前後大小；db.size 和 os.Stat(db.path) 的檔案大小都要等於 ref.size
-	//   5. checkState 檢查 k0..k9（k9 要找不到）
-	//   6. Compact 之後還要能繼續用：Put 一筆新的、Close、Open 同一個 path、再 checkState 一次
-	t.Skip("TODO")
+	db, path := openTemp(t)
+	keys := make([]string, 10)
+	for i := 0; i < 10; i++ {
+		keys[i] = fmt.Sprintf("k%d", i)
+	}
+	for round := 0; round < 100; round++ {
+		v := fmt.Sprintf("v%03d", round)
+		for _, k := range keys {
+			apply(t, db, op{k: k, v: v})
+		}
+	}
+	apply(t, db, op{del: true, k: "k9"})
+
+	// 只寫一份有效資料到 ref，拿來當「瘦身後預期大小」的基準
+	ref, _ := openTemp(t)
+	want := make(map[string]string, 9)
+	for i := 0; i < 9; i++ {
+		k := fmt.Sprintf("k%d", i)
+		apply(t, ref, op{k: k, v: "v099"})
+		want[k] = "v099"
+	}
+
+	before := db.size
+	if err := db.Compact(); err != nil {
+		t.Fatalf("Compact: %v", err)
+	}
+	t.Logf("Compact 前 %d bytes → 後 %d bytes（縮小 %.1f 倍）", before, db.size, float64(before)/float64(db.size))
+
+	if db.size != ref.size {
+		t.Fatalf("Compact 後 db.size = %d，預期 %d", db.size, ref.size)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if info.Size() != ref.size {
+		t.Fatalf("Compact 後檔案大小 = %d，預期 %d", info.Size(), ref.size)
+	}
+	checkState(t, db, keys, want)
+
+	// Compact 之後還要能繼續寫入並重開讀回
+	apply(t, db, op{k: "new", v: "ok"})
+	want["new"] = "ok"
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	db2, err := Open(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer db2.Close()
+	checkState(t, db2, append(keys, "new"), want)
 }
 
 // 範例（已寫好）：在 Compact 的每一個關鍵步驟模擬當機，重開之後資料都要正確，暫存檔也要被清掉。
 func TestCompactCrash(t *testing.T) {
-	t.Skip("步驟 4：Compact 寫好、Open 會刪暫存檔之後，拿掉這行")
 	for _, step := range []string{"written", "synced", "renamed"} {
 		t.Run(step, func(t *testing.T) {
 			db, path := openTemp(t)
@@ -82,7 +124,6 @@ func TestCompactCrash(t *testing.T) {
 // 注意：它抓不到「Get 的 ReadAt 在鎖外面」這個 bug，原因見 docs/day06.md 2.2 節。
 // 它檢查的是比較大的錯誤，例如 Compact 之後索引沒換好、Put 的資料不見了。
 func TestCompactConcurrentGet(t *testing.T) {
-	t.Skip("步驟 4：Compact 寫好之後，拿掉這行")
 	db, _ := openTemp(t)
 	for i := 0; i < 100; i++ {
 		db.Put([]byte(fmt.Sprintf("k%02d", i)), []byte(fmt.Sprintf("v%02d", i)))

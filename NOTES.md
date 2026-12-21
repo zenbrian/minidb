@@ -24,3 +24,14 @@
   - `BenchmarkPutAlways`（單執行緒）：`2,479,778 ns/op`（約 403 筆/秒，1.0 syncs/op）
   - `BenchmarkPutAlwaysParallel`（16 併發 + Group Commit）：`321,108 ns/op`（約 3,114 筆/秒，`0.1064 syncs/op`，每次 fsync 平均載約 9.4 筆，快了 7.7 倍）
 - **還不懂／待探索**：Windows 上用第二個檔案 handle 專做 `Sync` 的效能提升（Day 5 加分挑戰），以及檔案不斷長大後的 `Scan` 與 compaction（Day 6）。
+
+## Day 6
+- **做了什麼**：將 `LogKV.mu` 改為 `sync.RWMutex`（`Get`、`Scan`、`getByScan` 整段持讀鎖避免與 `Compact` 競態），實作 `Scan`（通過共用測試 `kvtest.RunSuite`）與 `Compact`（暫存檔寫入 → `fsync` → 關舊檔 → 原子 `os.Rename` → 重開更新狀態），並在 `OpenWith` 清理殘留的 `.compact` 暫存檔；補齊 `TestCompactShrinks` 並通過 `TestCompactCrash`（`written`/`synced`/`renamed`）與 `TestCompactConcurrentGet`。
+- **學到什麼**：
+  - 雜湊索引（`map`）沒有順序，範圍查詢 `Scan` 只能掃過所有 key 再過濾排序，時間隨總資料量線性變慢。
+  - Compaction 不能原地改寫原檔，必須「寫 `.compact` → `fsync` → 原子 `rename`」，且在 Windows 上必須先關舊檔 `db.f` 才能 `rename`，並跳過目錄 `fsync`。
+  - 以前在鎖外做 `ReadAt` 的優化，在加入 `Compact` 換檔後會變成競態 bug，因此需要改用 `RWMutex` 讓讀鎖保護整個讀取流程。
+- **實測數據**：
+  - `TestCompactShrinks`：`19,015 bytes → 171 bytes`（空間縮小 **111.2 倍**）
+  - `BenchmarkScanSmallRange`（同樣只查 10 筆）：`keys=1,000` 為 `54,061 ns/op`，`keys=100,000` 為 `1,686,357 ns/op`（慢 **31 倍**）
+- **還不懂／待探索**：如何用有序結構（B+ Tree）讓 `Scan` 不用掃全部 key，以及透過 page / buffer pool 管理磁碟空間（第 2 週）。
