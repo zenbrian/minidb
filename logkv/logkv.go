@@ -6,6 +6,8 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
+	"runtime"
 	"sync"
 	"time"
 
@@ -14,10 +16,12 @@ import (
 
 // LogKV 是第 1 週的引擎：所有寫入都追加到一個檔案的尾端。
 // Day 2 做了 Open、Put、Close；Day 3 加上 Get；Day 4 加上 Delete 與重啟復原；
-// Day 5 加上鎖與 fsync；Scan 是 Day 6。
+// Day 5 加上鎖與 fsync；Day 6 加上 Scan 與 Compact。
 type LogKV struct {
 	// mu 保護 f 的寫入、size、index、closed。拿的時間要很短（不要拿著它做 fsync）。
+	// TODO(Day 6 步驟 1)：改成 sync.RWMutex，Get、Scan、getByScan 用讀鎖（docs/day06.md 2.1、2.2 節）
 	mu     sync.Mutex
+	path   string // 資料檔的路徑，Compact 要用它找到暫存檔和 rename
 	f      *os.File
 	size   int64            // 目前檔案大小（也就是下一筆紀錄的 offset）
 	index  map[string]entry // key → 紀錄在檔案的位置
@@ -67,6 +71,8 @@ func Open(path string) (*LogKV, error) { return OpenWith(path, Options{}) }
 // OpenWith 開啟（或建立）path 這個資料檔，重開時重建索引並截掉殘缺尾巴。
 func OpenWith(path string, opts Options) (*LogKV, error) {
 	// 1. 唯讀掃描檔案，建出 index 並算出有效長度 valid
+	// TODO(Day 6 步驟 4)：先刪掉 path + ".compact"。它是上次 compaction 做到一半當機留下的，
+	//   這時原本的 data.log 一定還是完整的（docs/day06.md 1.2 節）。檔案不存在不算錯誤。
 	index, valid, err := load(path)
 	if err != nil {
 		return nil, err
@@ -84,6 +90,7 @@ func OpenWith(path string, opts Options) (*LogKV, error) {
 	}
 	db := &LogKV{
 		f:      f,
+		path:   path,
 		size:   valid,
 		index:  index,
 		opts:   opts,
@@ -225,6 +232,9 @@ func (db *LogKV) background() {
 }
 
 // Get 用索引直接跳到紀錄所在位置讀取。找不到回傳 minidb.ErrNotFound。
+// TODO(Day 6 步驟 1)：從查 index 到 ReadAt 結束，整段都要拿讀鎖。Day 5 把 ReadAt 放在鎖外面，
+//   有了 Compact 之後會讀到已經關掉或換掉的檔案（docs/day06.md 2.2 節）。
+//   建議把 ReadAt → Decode → 檢查 key 抽成 readValue(key, e)，Scan 也用得到。
 func (db *LogKV) Get(key []byte) ([]byte, error) {
 	db.mu.Lock()
 	e, ok := db.index[string(key)]
@@ -248,6 +258,7 @@ func (db *LogKV) Get(key []byte) ([]byte, error) {
 
 // getByScan 從檔案開頭掃到結尾，回傳 key 最後一次出現的值（最後一筆算數）。
 // 慢，但一定對：拿來檢查 Get，第 4 天重開時重建索引也會用到同樣的迴圈。
+// TODO(Day 6 步驟 1)：整段拿讀鎖，理由和 Get 一樣
 func (db *LogKV) getByScan(key []byte) ([]byte, error) {
 	db.mu.Lock()
 	size := db.size
@@ -296,5 +307,70 @@ func (db *LogKV) Delete(key []byte) error {
 	return nil
 }
 
-// Scan：Day 6 再做。
-func (db *LogKV) Scan(start, end []byte) (minidb.Iterator, error) { return nil, errTODO }
+// Scan 回傳 [start, end) 範圍內的 key，依序排列。start 或 end 是 nil 代表那一邊沒有邊界。
+// 雜湊索引沒有順序，只能把所有 key 拿出來過濾、排序（docs/day06.md 0 節，問題 2）。
+func (db *LogKV) Scan(start, end []byte) (minidb.Iterator, error) {
+	// TODO(Day 6 步驟 2)：
+	//   1. 拿讀鎖
+	//   2. 走過 db.index，留下範圍內的 key（提示 1）
+	//   3. slices.Sort（要 import "slices"）
+	//   4. 依序讀出 value，放進 &sliceIter{keys: ..., values: ..., pos: -1}
+	return nil, errTODO
+}
+
+// sliceIter 是一個走過切片的迭代器，和 Day 1 MemKV 的一樣。
+// Scan 時就把 key 和 value 全部讀出來，所以之後就算有人 Put 或 Compact，迭代器看到的也不會變。
+type sliceIter struct {
+	keys, values [][]byte
+	pos          int // 從 -1 開始，第一次 Next 之後變成 0
+}
+
+func (it *sliceIter) Next() bool    { it.pos++; return it.pos < len(it.keys) }
+func (it *sliceIter) Key() []byte   { return it.keys[it.pos] }
+func (it *sliceIter) Value() []byte { return it.values[it.pos] }
+func (it *sliceIter) Err() error    { return nil }
+func (it *sliceIter) Close() error  { return nil }
+
+// compactHook 給測試用來模擬「Compact 做到某一步時當機」。正常使用時是 nil。
+var compactHook func(step string) error
+
+// crashPoint 在 Compact 的關鍵步驟之間呼叫。測試設定了 compactHook 時，
+// 它可能回傳錯誤，Compact 就要立刻 return 這個錯誤（像當機一樣，後面的事都不做）。
+func (db *LogKV) crashPoint(step string) error {
+	if compactHook != nil {
+		return compactHook(step)
+	}
+	return nil
+}
+
+// syncDir 對目錄做 fsync，確定 rename 這件事也寫進磁碟了。
+// Windows 不能 fsync 目錄（會回 Access is denied），NTFS 自己會保護 rename，所以跳過。
+func syncDir(dir string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}
+
+// Compact 把還有效的紀錄搬到新檔，再原子替換掉舊檔（docs/day06.md 1.1、1.2 節）。
+// 搬的時候會擋住所有讀寫。
+func (db *LogKV) Compact() error {
+	// TODO(Day 6 步驟 3)：
+	//   1. 先拿 syncMu、再拿 mu（都用 defer 放掉）
+	//   2. 開暫存檔 db.path + ".compact"（os.O_CREATE|os.O_TRUNC|os.O_WRONLY），defer tmp.Close()
+	//   3. 照著 db.index 把每筆紀錄原封不動搬過去，同時建 newIndex、算新的 off（提示 2）
+	//   4. db.crashPoint("written")，有錯就 return
+	//   5. tmp.Sync()、tmp.Close()
+	//   6. db.crashPoint("synced")
+	//   7. db.f.Close() → os.Rename(暫存檔, db.path) → syncDir(filepath.Dir(db.path))
+	//      （Windows 上一定要先關舊檔才能 rename，見 1.3 節）
+	//   8. db.crashPoint("renamed")
+	//   9. 用 os.O_RDWR|os.O_APPEND 重新開 db.path，換掉 db.f、db.index、db.size、db.synced
+	_ = filepath.Dir // 寫完上面之後刪掉這行（只是讓 import 不報錯）
+	return errTODO
+}
