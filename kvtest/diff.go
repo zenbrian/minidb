@@ -1,6 +1,8 @@
 package kvtest
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"math/rand"
 	"strings"
@@ -54,26 +56,72 @@ func RunDifferential(t *testing.T, cfg DiffConfig) {
 			}
 
 		case r < 600: // get（25%）
-			// TODO(步驟 1)：k := randKey(rng)，記錄 "get %q"，兩邊都 Get，比對（提示 1）
-			//   需要 import "bytes" 和 "errors"
+			k := randKey(rng)
+			history = append(history, fmt.Sprintf("%6d  get %q", step, k))
+			want, werr := model.Get([]byte(k))
+			got, gerr := db.Get([]byte(k))
+			wantMissing := errors.Is(werr, minidb.ErrNotFound)
+			gotMissing := errors.Is(gerr, minidb.ErrNotFound)
+			if gerr != nil && !gotMissing {
+				fail(step, "Get(%q): %v", k, gerr)
+			}
+			if wantMissing != gotMissing || !bytes.Equal(want, got) {
+				fail(step, "Get(%q) = %q, %v；預期 %q, %v", k, got, gerr, want, werr)
+			}
 
 		case r < 750: // delete（15%）
-			// TODO(步驟 1)：記錄 "delete %q"，兩邊都 Delete，db 那邊不能回錯誤（提示 2）
-
+			k := randKey(rng)
+			history = append(history, fmt.Sprintf("%6d  delete %q", step, k))
+			if err := model.Delete([]byte(k)); err != nil {
+				fail(step, "model.Delete: %v", err)
+			}
+			if err := db.Delete([]byte(k)); err != nil {
+				fail(step, "Delete(%q): %v", k, err)
+			}
 		case r < 990: // scan（24%）
-			// TODO(步驟 1)：start, end := randBound(rng), randBound(rng)
-			//   記錄 "scan %s %s"（用 showBound 顯示，才分得出 nil 和空字串）
-			//   兩邊都用 scanAll 跑完，用 equalPairs 比對
+			start, end := randBound(rng), randBound(rng)
+			history = append(history, fmt.Sprintf("%6d  scan %s %s", step, showBound(start), showBound(end)))
+			want, err := scanAll(model, start, end)
+			if err != nil {
+				fail(step, "model.Scan: %v", err)
+			}
+			got, err := scanAll(db, start, end)
+			if err != nil {
+				fail(step, "Scan(%s, %s): %v", showBound(start), showBound(end), err)
+			}
+			if !equalPairs(got, want) {
+				fail(step, "Scan(%s, %s) = %v；預期 %v", showBound(start), showBound(end), got, want)
+			}
 
 		case r < 995: // reopen（0.5%）
-			// TODO(步驟 2)：cfg.Reopen 是 nil 就 continue；否則記錄 "reopen"，db = cfg.Reopen(db)
+			if cfg.Reopen == nil {
+				continue
+			}
+			history = append(history, fmt.Sprintf("%6d  reopen", step))
+			db = cfg.Reopen(db)
 
 		default: // compact（0.5%）
-			// TODO(步驟 2)：cfg.Compact 是 nil 就 continue；否則記錄 "compact"，呼叫它，有錯就 fail
+			if cfg.Compact == nil {
+				continue
+			}
+			history = append(history, fmt.Sprintf("%6d  compact", step))
+			if err := cfg.Compact(db); err != nil {
+				fail(step, "Compact: %v", err)
+			}
 		}
 	}
 
-	// TODO(步驟 2)：全部跑完，最後用 scanAll(…, nil, nil) 把兩邊的全部內容比一次
+	want, err := scanAll(model, nil, nil)
+	if err != nil {
+		fail(cfg.Steps, "最終 model.Scan: %v", err)
+	}
+	got, err := scanAll(db, nil, nil)
+	if err != nil {
+		fail(cfg.Steps, "最終 Scan: %v", err)
+	}
+	if !equalPairs(got, want) {
+		fail(cfg.Steps, "最終 Scan = %v；預期 %v", got, want)
+	}
 }
 
 // randKey 從 k00..k19 裡挑一個，偶爾是空字串。key 故意很少，覆寫和刪除才會常常碰到（1.3 節）。

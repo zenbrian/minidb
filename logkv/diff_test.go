@@ -34,9 +34,15 @@ func TestDifferential(t *testing.T) {
 				Steps: steps,
 				Model: func() minidb.KV { return memkv.New() },
 				Open:  open,
-				// TODO(步驟 2)：
-				//   Reopen：先 db.Close()（有錯就 t.Fatalf），再 return open()
-				//   Compact：db.(*LogKV).Compact()（型別斷言，見 docs/day07.md 2.2 節）
+				Reopen: func(db minidb.KV) minidb.KV {
+					if err := db.Close(); err != nil {
+						t.Fatalf("Close: %v", err)
+					}
+					return open()
+				},
+				Compact: func(db minidb.KV) error {
+					return db.(*LogKV).Compact()
+				},
 			})
 		})
 	}

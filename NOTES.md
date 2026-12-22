@@ -35,3 +35,16 @@
   - `TestCompactShrinks`：`19,015 bytes → 171 bytes`（空間縮小 **111.2 倍**）
   - `BenchmarkScanSmallRange`（同樣只查 10 筆）：`keys=1,000` 為 `54,061 ns/op`，`keys=100,000` 為 `1,686,357 ns/op`（慢 **31 倍**）
 - **還不懂／待探索**：如何用有序結構（B+ Tree）讓 `Scan` 不用掃全部 key，以及透過 page / buffer pool 管理磁碟空間（第 2 週）。
+
+## Day 7（第 1 週總結：LogKV / Bitcask 架構）
+- **做了什麼**：完成 `kvtest.RunDifferential` 隨機差分測試，讓 `LogKV` 與 `MemKV` 同步執行 5 個固定 seed × 2 萬步（共 10 萬步，含 `put`、`get`、`delete`、`scan`、`reopen`、`compact`）並全部通過；親手在 `load` 註解掉墓碑處理驗證測試確實能在第 608 步精準抓出並可重現。
+- **LogKV（Bitcask 式引擎）優缺點總結**：
+  - **優點**：
+    - **寫入極快**：所有 `Put`/`Delete` 只做檔尾順序追加（append-only），磁碟不需隨機尋道（搭配 Group Commit 在 `SyncAlways` 下也能大幅提高吞吐）。
+    - **點查極快（O(1)）**：記憶體裡維護 `map[string]entry`（key → `{off, size}`），一次 `ReadAt` 直接跳到檔案位置讀出。
+    - **當機復原簡單可靠**：CRC32 抓損壞、開檔掃描截斷殘缺尾巴（前綴性質）、Compaction 用「暫存檔 → `fsync` → 原子 `rename`」保證不毀檔。
+  - **缺點（第 2 週做 B+ Tree 的原因）**：
+    - **所有 key 必須全放進記憶體**：若有 1 億個 key，光是 `index` 就會吃掉數 GB 記憶體，且重開機掃描重建索引會越來越慢。
+    - **範圍查詢 `Scan` 很慢**：雜湊表沒有順序，只查 10 筆也要掃過全部 key 再排序（1,000 keys 54 µs → 100,000 keys 1,686 µs）。
+    - **空間放大與寫放大權衡**：刪除與覆寫會留下垃圾，必須靠 Compaction 回收空間，但重寫檔案會增加寫放大。
+  - **適合場景**：key 數量裝得進記憶體、高併發寫入、以點查為主、幾乎不做範圍查詢的系統（如 Riak / Bitcask）。
