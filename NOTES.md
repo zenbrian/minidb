@@ -48,3 +48,17 @@
     - **範圍查詢 `Scan` 很慢**：雜湊表沒有順序，只查 10 筆也要掃過全部 key 再排序（1,000 keys 54 µs → 100,000 keys 1,686 µs）。
     - **空間放大與寫放大權衡**：刪除與覆寫會留下垃圾，必須靠 Compaction 回收空間，但重寫檔案會增加寫放大。
   - **適合場景**：key 數量裝得進記憶體、高併發寫入、以點查為主、幾乎不做範圍查詢的系統（如 Riak / Bitcask）。
+
+## Day 8（頁 Page 與 Pager）
+- **做了什麼**：實作 `page/meta.go`（第 0 頁 meta 的編解碼與驗證）與 `page/pager.go`（`Open`、`ReadPage`、`WritePage`、`Allocate`、`Free` 與磁碟上的 free list），並完成 `TestInvalidPage`、`TestFreeReuse`、`TestReopenKeepsMeta` 等全部測試。
+- **核心比喻（一本書）**：
+  - **第 0 頁（meta 頁）＝書的封面與版權頁**：不存使用者的資料，記錄檔案身分證（`magic = "MINIDBPG"`）、版本、每頁大小（4096 bytes）、總頁數（`numPages`）、B+ Tree 根節點頁號（`root`），以及回收空白頁清單的起點（`freeHead`）。
+  - **正文頁（第 1 頁起）＝硬碟上的固定大小陣列**：第 `n` 頁的位置永遠是 `n × 4096`，靠 `*os.File` 內建的 `ReadAt` / `WriteAt` 直接隨機跳頁讀寫（邏輯上在檔案裡連續，實體上在 SSD/硬碟由檔案系統分散管理）。
+  - **`Allocate()`**：直接看封面的 `freeHead`（O(1) 不必逐頁翻找）——回收清單有空頁就抽第一張出來清成全 0 重用；沒有空頁才在書尾裝訂一張新空白頁。
+  - **`Free(id)`**：把廢頁收進存在空頁開頭 4 bytes 的 linked list（free list），檔案本身不會縮小，留給未來 `Allocate()` 重複使用。
+- **學到什麼**：
+  - 寫入順序原則「寧可浪費空間，不要弄壞資料」：長檔時先寫出新頁再改 `numPages`；釋放時先寫 `next` 進廢頁再改 `freeHead`，且每次改完 meta 都要立刻寫回第 0 頁。
+  - `Pager` 只管借出/讀寫/回收 4KB 格子，不處理頁內裝什麼或寫滿怎麼辦（那是 Day 9 Slotted Page 與 Day 11～13 B+ Tree 分裂的事）。
+- **實測數據**：
+  - `TestFreeReuse`：配置 1,000 頁 → 釋放 500 頁 → 再配置 500 頁，檔案大小維持 **4,100,096 bytes**（1,001 頁 × 4,096 bytes）完全不變。
+- **還不懂／待探索**：4KB 頁內如何存放多筆變長紀錄（Day 9 Slotted Page）、原地改寫遇到 torn page 的保護（Day 18 WAL）。

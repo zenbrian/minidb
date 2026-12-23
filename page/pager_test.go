@@ -170,34 +170,158 @@ func TestOpenRejectsGarbage(t *testing.T) {
 	}
 }
 
-// TODO(步驟 2)：不合法的頁號和 buf 長度都要回傳錯誤。
-//   - 先 Allocate 一次，現在有第 0、1 頁
-//   - 頁號 0、2、1000：ReadPage、WritePage、Free 都要 errors.Is(err, ErrInvalidPage)
-//   - buf 長度 0、100、PageSize+1：ReadPage、WritePage 都要 errors.Is(err, ErrBufSize)
 func TestInvalidPage(t *testing.T) {
-	t.Skip("TODO(步驟 2)")
+	p, _ := openTemp(t)
+	if _, err := p.Allocate(); err != nil {
+		t.Fatalf("Allocate: %v", err)
+	}
+
+	buf := make([]byte, PageSize)
+	for _, id := range []PageID{0, 2, 1000} {
+		if err := p.ReadPage(id, buf); !errors.Is(err, ErrInvalidPage) {
+			t.Fatalf("ReadPage(%d) err = %v，預期 ErrInvalidPage", id, err)
+		}
+		if err := p.WritePage(id, buf); !errors.Is(err, ErrInvalidPage) {
+			t.Fatalf("WritePage(%d) err = %v，預期 ErrInvalidPage", id, err)
+		}
+		if err := p.Free(id); !errors.Is(err, ErrInvalidPage) {
+			t.Fatalf("Free(%d) err = %v，預期 ErrInvalidPage", id, err)
+		}
+	}
+
+	for _, n := range []int{0, 100, PageSize + 1} {
+		bad := make([]byte, n)
+		if err := p.ReadPage(1, bad); !errors.Is(err, ErrBufSize) {
+			t.Fatalf("ReadPage(len=%d) err = %v，預期 ErrBufSize", n, err)
+		}
+		if err := p.WritePage(1, bad); !errors.Is(err, ErrBufSize) {
+			t.Fatalf("WritePage(len=%d) err = %v，預期 ErrBufSize", n, err)
+		}
+	}
 }
 
-// TODO(步驟 4)：今天的完成標準——配置 1,000 頁、釋放 500 頁、再配置 500 頁，檔案大小不變（提示 5）。
-//  1. Allocate 1,000 次，每頁都用 WritePage 寫滿 0xAB（弄髒，等等才驗得出「重用時有清成 0」）
-//  2. 記下檔案大小（fileSize）
-//  3. Free 第 2、4、6、…、1000 頁，用 map[PageID]bool 記下釋放了哪些
-//  4. 再 Allocate 500 次：每次回傳的頁號都要在 map 裡（用過就從 map 刪掉，才抓得到重複配置），
-//     而且讀出來全是 0
-//  5. 檔案大小要跟第 2 步一樣；NumPages 要是 1001
-//  6. 再 Allocate 一次，free list 用完了，應該拿到 1001
 func TestFreeReuse(t *testing.T) {
-	t.Skip("TODO(步驟 4)")
+	p, path := openTemp(t)
+
+	// 1. Allocate 1,000 次，每頁寫滿 0xAB
+	dirty := fill(0xAB)
+	for i := 0; i < 1000; i++ {
+		id, err := p.Allocate()
+		if err != nil {
+			t.Fatalf("Allocate #%d: %v", i, err)
+		}
+		if err := p.WritePage(id, dirty); err != nil {
+			t.Fatalf("WritePage(%d): %v", id, err)
+		}
+	}
+
+	// 2. 記下檔案大小（1001 頁 = 4,100,096 bytes）
+	sizeBefore := fileSize(t, path)
+
+	// 3. 釋放偶數頁 2, 4, ..., 1000（共 500 頁）
+	freed := make(map[PageID]bool, 500)
+	for id := PageID(2); id <= 1000; id += 2 {
+		if err := p.Free(id); err != nil {
+			t.Fatalf("Free(%d): %v", id, err)
+		}
+		freed[id] = true
+	}
+
+	// 4. 再 Allocate 500 次：每次都要拿到剛釋放的頁（不可重複），且內容已清為全 0
+	zero := make([]byte, PageSize)
+	buf := make([]byte, PageSize)
+	for i := 0; i < 500; i++ {
+		id, err := p.Allocate()
+		if err != nil {
+			t.Fatalf("re-Allocate #%d: %v", i, err)
+		}
+		if !freed[id] {
+			t.Fatalf("Allocate 回傳 %d，不是剛釋放的頁（或重複配置）", id)
+		}
+		delete(freed, id)
+		if err := p.ReadPage(id, buf); err != nil {
+			t.Fatalf("ReadPage(%d): %v", id, err)
+		}
+		if !bytes.Equal(buf, zero) {
+			t.Fatalf("重用的第 %d 頁沒有清成全 0", id)
+		}
+	}
+
+	// 5. 檔案大小不變，NumPages 仍是 1001
+	sizeAfter := fileSize(t, path)
+	t.Logf("配置 1000 頁 → 釋放 500 頁 → 重用 500 頁：檔案大小 %d bytes（維持不變）", sizeAfter)
+	if sizeAfter != sizeBefore {
+		t.Fatalf("檔案大小變成了 %d，預期維持 %d", sizeAfter, sizeBefore)
+	}
+	if got := p.NumPages(); got != 1001 {
+		t.Fatalf("NumPages = %d，預期 1001", got)
+	}
+
+	// 6. free list 已空，再 Allocate 一次應長出第 1001 頁
+	id, err := p.Allocate()
+	if err != nil {
+		t.Fatalf("Allocate 1001: %v", err)
+	}
+	if id != 1001 {
+		t.Fatalf("free list 用完後 Allocate = %d，預期 1001", id)
+	}
 }
 
-// TODO(步驟 4)：關掉再打開，numPages、root、free list、資料都要還在。
-//  1. 自己 Open（不要用 openTemp，因為要手動 Close 再重開）
-//  2. Allocate 5 頁（第 1..5 頁），每頁寫不同內容，例如 fill(byte('0'+id))
-//  3. Free(3)、SetRoot(4)、Close
-//  4. 重開：NumPages 是 6、Root 是 4、第 5 頁內容還在
-//  5. 下一次 Allocate 要拿到 3（free list 有存下來），再下一次拿到 6
 func TestReopenKeepsMeta(t *testing.T) {
-	t.Skip("TODO(步驟 4)")
+	path := filepath.Join(t.TempDir(), "data.db")
+	p, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	for i := 1; i <= 5; i++ {
+		id, err := p.Allocate()
+		if err != nil {
+			t.Fatalf("Allocate: %v", err)
+		}
+		if err := p.WritePage(id, fill(byte('0'+id))); err != nil {
+			t.Fatalf("WritePage(%d): %v", id, err)
+		}
+	}
+	if err := p.Free(3); err != nil {
+		t.Fatalf("Free(3): %v", err)
+	}
+	if err := p.SetRoot(4); err != nil {
+		t.Fatalf("SetRoot(4): %v", err)
+	}
+	if err := p.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// 重開驗證 meta、資料、free list 都在
+	p2, err := Open(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer p2.Close()
+
+	if got := p2.NumPages(); got != 6 {
+		t.Fatalf("重開後 NumPages = %d，預期 6", got)
+	}
+	if got := p2.Root(); got != 4 {
+		t.Fatalf("重開後 Root = %d，預期 4", got)
+	}
+	buf := make([]byte, PageSize)
+	if err := p2.ReadPage(5, buf); err != nil {
+		t.Fatalf("ReadPage(5): %v", err)
+	}
+	if !bytes.Equal(buf, fill('0'+5)) {
+		t.Fatalf("重開後第 5 頁內容不符")
+	}
+
+	// 下一次 Allocate 應重用第 3 頁，再下一次長出第 6 頁
+	id1, err := p2.Allocate()
+	if err != nil || id1 != 3 {
+		t.Fatalf("重開後第 1 次 Allocate = %d, %v；預期 3", id1, err)
+	}
+	id2, err := p2.Allocate()
+	if err != nil || id2 != 6 {
+		t.Fatalf("重開後第 2 次 Allocate = %d, %v；預期 6", id2, err)
+	}
 }
 
 // 範例（已寫好）：模擬「沒有 Close 就當機」。

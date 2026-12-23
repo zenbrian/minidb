@@ -1,5 +1,10 @@
 package page
 
+import (
+	"encoding/binary"
+	"fmt"
+)
+
 // 第 0 頁（meta 頁）的格式，全部 little-endian：
 //
 //	偏移  長度  欄位
@@ -26,18 +31,37 @@ type meta struct {
 
 // encodeMeta 把 m 寫進 buf（長度至少 metaMinSize）。
 func encodeMeta(m meta, buf []byte) {
-	// TODO(步驟 1)：照上面的表格把 6 個欄位寫進 buf（提示 1）
-	//   magic 用 copy(buf[0:8], magic)
-	//   其他用 binary.LittleEndian.PutUint32；PageID 要先轉成 uint32
+	copy(buf[0:8], magic)
+	binary.LittleEndian.PutUint32(buf[8:12], version)
+	binary.LittleEndian.PutUint32(buf[12:16], m.pageSize)
+	binary.LittleEndian.PutUint32(buf[16:20], m.numPages)
+	binary.LittleEndian.PutUint32(buf[20:24], uint32(m.freeHead))
+	binary.LittleEndian.PutUint32(buf[24:28], uint32(m.root))
 }
 
 // decodeMeta 從 buf 讀回 meta，並檢查 magic、version、pageSize、numPages。
 // 任何一個不對都回傳包著 ErrBadMeta 的錯誤：fmt.Errorf("%w: ...", ErrBadMeta, ...)
 func decodeMeta(buf []byte) (meta, error) {
-	// TODO(步驟 1)：
-	//   1. len(buf) < metaMinSize → 錯誤
-	//   2. magic 不是 "MINIDBPG" → 錯誤
-	//   3. version 不是 1 → 錯誤
-	//   4. 讀出 4 個欄位；pageSize 不是 PageSize、numPages 是 0 → 錯誤
-	return meta{}, errTODO
+	if len(buf) < metaMinSize {
+		return meta{}, fmt.Errorf("%w: buffer 太短 (%d < %d)", ErrBadMeta, len(buf), metaMinSize)
+	}
+	if string(buf[0:8]) != magic {
+		return meta{}, fmt.Errorf("%w: magic = %q", ErrBadMeta, buf[0:8])
+	}
+	if v := binary.LittleEndian.Uint32(buf[8:12]); v != version {
+		return meta{}, fmt.Errorf("%w: version = %d", ErrBadMeta, v)
+	}
+	m := meta{
+		pageSize: binary.LittleEndian.Uint32(buf[12:16]),
+		numPages: binary.LittleEndian.Uint32(buf[16:20]),
+		freeHead: PageID(binary.LittleEndian.Uint32(buf[20:24])),
+		root:     PageID(binary.LittleEndian.Uint32(buf[24:28])),
+	}
+	if m.pageSize != PageSize {
+		return meta{}, fmt.Errorf("%w: pageSize = %d", ErrBadMeta, m.pageSize)
+	}
+	if m.numPages == 0 {
+		return meta{}, fmt.Errorf("%w: numPages = 0", ErrBadMeta)
+	}
+	return m, nil
 }
