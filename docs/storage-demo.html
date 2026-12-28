@@ -746,8 +746,8 @@ function drawPage(s){
   $('ps').textContent=(mem?`frame ${s.table[view]} 裡的版本`:'磁碟上的版本')+(fe?`，連續空閒 ${fs} bytes`:'，全部是 0，還沒初始化');
   if(sel>=n)sel=0;
   $('slots').innerHTML=cell('','hdr','header',`${n} 個 slot，freeEnd ${fe}`,hex(b,0,4))+Array.from({length:n},(_,i)=>{const [o,l]=slotAt(b,i);return cell((o?'':'gone')+(i===sel?' sel':''),'s'+i,`slot ${i}`,o?`從 ${o}，長 ${l}`:'已刪除',hex(b,4+i*4,4),`data-s="${i}"`)}).join('');
-  const w=$('bar').clientWidth,fePx=fe/PS*w,dirPx=Math.min(fePx,Math.max(3,dirEnd/PS*w)),frPx=Math.max(0,fePx-dirPx);
-  $('bar').innerHTML=`<span class="dir" title="header 4 + ${n} slot × 4 = ${dirEnd} bytes" style="left:0;width:${dirPx}px"></span>`+(fs>0?`<span class="fr" data-k="free0" style="left:${dirPx}px;width:${frPx}px">${frPx>70?`空閒<br>${fs}`:''}</span>`:'')+
+  const w=$('bar').clientWidth,fePx=fe/PS*w,dirPx=Math.min(fePx,Math.max(58,dirEnd/PS*w)),frPx=Math.max(0,fePx-dirPx);
+  $('bar').innerHTML=`<span class="dir" title="header 4 + ${n} slot × 4 = ${dirEnd} bytes" style="left:0;width:${dirPx}px">${dirPx>=48?`目錄<br>${dirEnd}B`:''}</span>`+(fs>0?`<span class="fr" data-k="free0" style="left:${dirPx}px;width:${frPx}px">${frPx>70?`空閒<br>${fs}`:''}</span>`:'')+
    L.map(x=>{const px=x.l/PS*w;if(x.i===undefined)return `<span class="dead" style="left:${pc(x.o)};width:${pc(x.l)}">${px>44?`<span>洞 ${x.l}</span>`:''}</span>`;
     const t=label(b.slice(x.o,x.o+x.l));return `<button type="button" class="r${x.i===sel?' sel':''}" data-k="r${x.i}" data-m="r${view}-${x.i}" data-s="${x.i}" aria-label="slot ${x.i}，${esc(t)}，${x.l} bytes" style="left:${pc(x.o)};width:${pc(x.l)}">${px>105?esc(t.length>13?t.slice(0,12)+'…':t)+`<br>${x.l} bytes`:px>22?'s'+x.i:''}</button>`}).join('');
     $('axis').innerHTML=`<span style="left:0">目錄 0..${dirEnd}</span>${fePx>140&&fePx<w-85?`<span style="left:${pc(fe)};transform:translateX(-50%)">freeEnd ${fe}</span>`:''}<span style="right:0">4096</span>`;
