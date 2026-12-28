@@ -62,3 +62,13 @@
 - **實測數據**：
   - `TestFreeReuse`：配置 1,000 頁 → 釋放 500 頁 → 再配置 500 頁，檔案大小維持 **4,100,096 bytes**（1,001 頁 × 4,096 bytes）完全不變。
 - **還不懂／待探索**：4KB 頁內如何存放多筆變長紀錄（Day 9 Slotted Page）、原地改寫遇到 torn page 的保護（Day 18 WAL）。
+
+## Day 9（Slotted Page——頁內變長紀錄管理）
+- **做了什麼**：實作 `page/slotted.go`（`FreeSpace`、`Insert` 含重用已刪除 slot、`Get` 回傳複本、`Delete` 只做標記、`Compact` 頁內整理），並完成 `TestSlotReuse`、`TestFillDeleteCompact` 與 1 萬步隨機差分測試 `TestRandomSlotted`。
+- **學到什麼**：
+  - 處理頁內「每筆資料長度不一」的解法：開頭只有 4 bytes 的 `header`（`numSlots` + `freeEnd`）是固定預留的，**`slot` 目錄預設不預留空間（0 bytes）**，每插一筆才動態往右長 4 bytes（存 `(off, len)`），右邊變長紀錄則從 `4096` 往左長，兩邊自動瓜分 4092 bytes 直到快撞在一起，不管塞 1 筆大紀錄或幾百筆小紀錄都不浪費空間。
+  - 查詢永遠是兩步跳（先到 `4 + i×4` 查 `slot i` 拿 `(off, len)`，再切出資料）；`Compact()` 搬動資料時只改 `slot` 裡的 `off`，外部記住的 slot 編號保持穩定（對應 PostgreSQL 的 `ctid = (頁號, line pointer)`）。
+  - `Delete` 只把 `slot` 標記為 `off = 0`（留下碎片洞、`FreeSpace()` 不變）；單頁 `Compact()` 雖掃過頁內活著的紀錄（頁內 $O(n)$），但因每頁上限 4KB 且純記憶體操作，對整個資料庫來說是 $O(1)$（實測：19 筆 100 bytes 約 6 µs、146 筆 10 bytes 約 60 µs，筆數越多越慢）。
+- **實測數據**：
+  - `TestRandomSlotted`（10,000 步、0.08s）：插入 **4,504 次**、刪除 **4,465 次**、頁滿跳過 **1,031 次**、Compact **2,230 次**，每步內容與每 100 步的精確空閒空間全部吻合。
+- **還不懂／待探索**：記憶體裡如何快取多個 4KB 頁、滿了怎麼淘汰與 pin 機制（Day 10 Buffer Pool）。

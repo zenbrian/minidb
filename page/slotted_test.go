@@ -3,7 +3,10 @@ package page
 import (
 	"bytes"
 	"errors"
+	"fmt"
+	"math/rand"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -180,43 +183,194 @@ func TestSlottedThroughPager(t *testing.T) {
 	mustGet(t, sp2, 1, []byte("course:os201"))
 }
 
-// TODO(步驟 2)：刪除的 slot 要被重用。
-//  1. 插入 "a"、"b"、"c"，Delete(1)，記下 FreeSpace
-//  2. 插入 "zz"：要拿到 slot 1、NumSlots 還是 3
-//  3. FreeSpace 只少 2（重用 slot 不用多付 4 bytes）
-//  4. Get(1) 是 "zz"
-//  5. 剛好塞滿：Delete(0)，再插入一筆長度 = FreeSpace() 的紀錄，要成功、拿到 slot 0，
-//     之後 FreeSpace 是 0（如果重用時還是多算 4 bytes，這裡會變成 ErrPageFull）
 func TestSlotReuse(t *testing.T) {
-	t.Skip("TODO(步驟 2)")
+	p := newPage()
+	mustInsert(t, p, []byte("a"))
+	mustInsert(t, p, []byte("b"))
+	mustInsert(t, p, []byte("c"))
+	if err := p.Delete(1); err != nil {
+		t.Fatalf("Delete(1): %v", err)
+	}
+	free := p.FreeSpace()
+
+	slot := mustInsert(t, p, []byte("zz"))
+	if slot != 1 {
+		t.Fatalf("重用後拿到 slot %d，預期 1", slot)
+	}
+	if n := p.NumSlots(); n != 3 {
+		t.Fatalf("NumSlots = %d，預期 3", n)
+	}
+	if f := p.FreeSpace(); f != free-2 {
+		t.Fatalf("重用後 FreeSpace = %d，預期 %d（只少 2 bytes）", f, free-2)
+	}
+	mustGet(t, p, 1, []byte("zz"))
+
+	// 剛好塞滿：Delete(0) 後插入長度等於 FreeSpace() 的紀錄，重用 slot 0 不多付 4 bytes
+	if err := p.Delete(0); err != nil {
+		t.Fatalf("Delete(0): %v", err)
+	}
+	exact := rec('E', p.FreeSpace())
+	slot2 := mustInsert(t, p, exact)
+	if slot2 != 0 {
+		t.Fatalf("第二次重用拿到 slot %d，預期 0", slot2)
+	}
+	if f := p.FreeSpace(); f != 0 {
+		t.Fatalf("剛好塞滿後 FreeSpace = %d，預期 0", f)
+	}
+	mustGet(t, p, 0, exact)
 }
 
-// TODO(步驟 3)：今天的課表測試——塞滿一頁、刪一半、整理後能再塞（提示 5）。
-//  1. 一直插入 100 bytes 的紀錄（每筆內容不同，例如 rec(byte('A'+n%26), 100)），直到 ErrPageFull。
-//     應該剛好 39 筆（為什麼？見 1.3 節）
-//  2. 刪掉偶數 slot（0、2、…、38，共 20 筆）
-//  3. 再插一筆 100 bytes：還是 ErrPageFull（空間有 2,000 bytes，但都是零散的洞）
-//  4. Compact。FreeSpace 要是 36 + 20×100
-//  5. 奇數 slot 的內容都還在、slot 編號沒變
-//  6. 再一直插入 100 bytes 直到 ErrPageFull：應該剛好 20 筆，而且拿到的都是偶數 slot
-//  7. 奇數 slot 的內容還是都在
 func TestFillDeleteCompact(t *testing.T) {
-	t.Skip("TODO(步驟 3)")
+	p := newPage()
+	// 1. 塞滿 100 bytes 的紀錄 → 應剛好 39 筆
+	n := 0
+	for {
+		_, err := p.Insert(rec(byte('A'+n%26), 100))
+		if errors.Is(err, ErrPageFull) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("Insert #%d: %v", n, err)
+		}
+		n++
+	}
+	if n != 39 {
+		t.Fatalf("塞滿筆數 = %d，預期 39", n)
+	}
+
+	// 2. 刪掉所有偶數 slot（0, 2, ..., 38，共 20 筆）
+	for i := 0; i < 39; i += 2 {
+		if err := p.Delete(i); err != nil {
+			t.Fatalf("Delete(%d): %v", i, err)
+		}
+	}
+
+	// 3. 還沒 Compact 前，洞雖然有 2000 bytes，但連續空閒只有 36 bytes → 放不下 100 bytes
+	if _, err := p.Insert(rec('Z', 100)); !errors.Is(err, ErrPageFull) {
+		t.Fatalf("Compact 前 Insert(100) err = %v，預期 ErrPageFull", err)
+	}
+
+	// 4. Compact 後，FreeSpace 應變為 36 + 20*100 = 2036
+	p.Compact()
+	if f := p.FreeSpace(); f != 36+20*100 {
+		t.Fatalf("Compact 後 FreeSpace = %d，預期 %d", f, 36+20*100)
+	}
+
+	// 5. 奇數 slot 內容都還在、編號不變
+	for i := 1; i < 39; i += 2 {
+		mustGet(t, p, i, rec(byte('A'+i%26), 100))
+	}
+
+	// 6. 再塞 100 bytes 直到滿 → 應剛好 20 筆，且全部重用偶數 slot
+	added := 0
+	for {
+		slot, err := p.Insert(rec('Z', 100))
+		if errors.Is(err, ErrPageFull) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("再插入 #%d: %v", added, err)
+		}
+		if slot%2 != 0 {
+			t.Fatalf("再插入拿到奇數 slot %d，預期重用偶數 slot", slot)
+		}
+		added++
+	}
+	if added != 20 {
+		t.Fatalf("Compact 後再插入 = %d 筆，預期 20 筆", added)
+	}
+
+	// 7. 奇數 slot 內容依然完好
+	for i := 1; i < 39; i += 2 {
+		mustGet(t, p, i, rec(byte('A'+i%26), 100))
+	}
 }
 
-// TODO(步驟 4)：今天的完成標準——隨機插入與刪除 1 萬次，跟 map 對答案（提示 6）。
-// 需要 import "fmt"、"math/rand" 和 "slices"。
-//   - rng := rand.New(rand.NewSource(1))，model := map[int][]byte{}（slot → 內容）
-//   - 每一步：45% 刪除一筆活著的（model 不是空的時候；挑法見提示 6，要先排序才能重現），其他時候插入一筆
-//     長度隨機的紀錄（0～200 bytes 加上一個前綴，例如 fmt.Sprintf("%d:", step)）
-//   - 插入遇到 ErrPageFull：Compact 再試一次；還是滿的就跳過這一步
-//   - Insert 回傳的 slot 不能是 model 裡還在用的
-//   - 每一步都檢查：每個 slot 的 Get 結果跟 model 一樣（存在／不存在、內容）；
-//     Get(NumSlots()) 和 Delete(NumSlots()) 都要回傳 ErrBadSlot
-//   - 每 100 步 Compact 一次，然後檢查
-//     FreeSpace == PageSize − 4 − 4×NumSlots − （model 裡所有紀錄的長度總和）
 func TestRandomSlotted(t *testing.T) {
-	t.Skip("TODO(步驟 4)")
+	p := newPage()
+	rng := rand.New(rand.NewSource(1))
+	model := map[int][]byte{}
+
+	var inserts, deletes, fulls, compacts int
+	const steps = 10_000
+
+	for step := 0; step < steps; step++ {
+		if len(model) > 0 && rng.Intn(100) < 45 {
+			// 45% 刪除一筆活著的（先排序讓同 seed 可重現）
+			slots := make([]int, 0, len(model))
+			for s := range model {
+				slots = append(slots, s)
+			}
+			slices.Sort(slots)
+			s := slots[rng.Intn(len(slots))]
+			if err := p.Delete(s); err != nil {
+				t.Fatalf("step %d: Delete(%d): %v", step, s, err)
+			}
+			delete(model, s)
+			deletes++
+		} else {
+			// 55% 插入一筆隨機長度（0~200 bytes + 前綴）
+			payload := make([]byte, rng.Intn(201))
+			for i := range payload {
+				payload[i] = byte('a' + rng.Intn(26))
+			}
+			r := append([]byte(fmt.Sprintf("%d:", step)), payload...)
+			slot, err := p.Insert(r)
+			if errors.Is(err, ErrPageFull) {
+				p.Compact()
+				compacts++
+				slot, err = p.Insert(r)
+			}
+			if errors.Is(err, ErrPageFull) {
+				fulls++
+			} else if err != nil {
+				t.Fatalf("step %d: Insert: %v", step, err)
+			} else {
+				if _, exists := model[slot]; exists {
+					t.Fatalf("step %d: Insert 回傳了還在使用的 slot %d", step, slot)
+				}
+				model[slot] = r
+				inserts++
+			}
+		}
+
+		// 每一步比對所有 slot
+		for s := 0; s < p.NumSlots(); s++ {
+			got, err := p.Get(s)
+			want, ok := model[s]
+			if ok {
+				if err != nil || !bytes.Equal(got, want) {
+					t.Fatalf("step %d: Get(%d) = %q, %v；預期 %q", step, s, got, err, want)
+				}
+			} else {
+				if !errors.Is(err, ErrBadSlot) {
+					t.Fatalf("step %d: Get(已刪 %d) err = %v，預期 ErrBadSlot", step, s, err)
+				}
+			}
+		}
+		if _, err := p.Get(p.NumSlots()); !errors.Is(err, ErrBadSlot) {
+			t.Fatalf("step %d: Get(NumSlots) err = %v，預期 ErrBadSlot", step, err)
+		}
+		if err := p.Delete(p.NumSlots()); !errors.Is(err, ErrBadSlot) {
+			t.Fatalf("step %d: Delete(NumSlots) err = %v，預期 ErrBadSlot", step, err)
+		}
+
+		// 每 100 步 Compact 一次並檢查精確的空閒空間公式
+		if (step+1)%100 == 0 {
+			p.Compact()
+			compacts++
+			totalLen := 0
+			for _, r := range model {
+				totalLen += len(r)
+			}
+			wantFree := PageSize - slottedHeaderSize - slotSize*p.NumSlots() - totalLen
+			if got := p.FreeSpace(); got != wantFree {
+				t.Fatalf("step %d: Compact 後 FreeSpace = %d，預期 %d", step, got, wantFree)
+			}
+		}
+	}
+
+	t.Logf("10,000 步完成：插入 %d 次、刪除 %d 次、頁滿跳過 %d 次、Compact %d 次", inserts, deletes, fulls, compacts)
 }
 
 // 加分題的 dump 工具，順便看看長什麼樣子。
