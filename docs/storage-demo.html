@@ -1,0 +1,830 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>minidb 儲存層動畫</title>
+<meta name="claude:search" content="可操作的資料庫儲存層動畫：磁碟檔案切成 4KB 頁、slotted page 的 slot 目錄與紀錄、只有 3 格的 Buffer Pool。可以找、寫、刪、整理資料，逐步看 Go 程式執行到哪一行，以及 LRU 換出、dirty 寫回、pin 和當機時發生什麼事。類似演算法視覺化工具或資料庫內部原理教學模擬器，藍白配色。">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;600&family=Noto+Sans+TC:wght@400;500;700&family=Space+Grotesk:wght@600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#0a0d18);--ink:light-dark(#0b0d14,#eef1fb);--mut:light-dark(#4d5468,#a5adc6);--zone:light-dark(#eef2ff,#141a30);--card:light-dark(#fff,#0f1426);--line:light-dark(#b9c4ea,#36416b);--cob:#1240e0;--cobink:light-dark(#1240e0,#9db3ff);--rec:light-dark(#1240e0,#4569ff);--hot:light-dark(#cf2a10,#ff7a5c);--hotbg:light-dark(#ffe6e0,#40170f)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,"Noto Sans TC","PingFang TC","Microsoft JhengHei",system-ui,sans-serif;overflow-x:clip}
+h1,h2,.num{font-family:"Space Grotesk","Noto Sans TC","Microsoft JhengHei",sans-serif;font-weight:600;line-height:1.1;margin:0}
+h1{font-size:clamp(30px,4.4vw,46px)}h2{font-size:22px}h3{font-size:16px;font-weight:600;margin:0}
+p{margin:0;max-width:68ch}
+code,pre,.mono{font-family:"JetBrains Mono",Consolas,monospace;font-variant-ligatures:none}
+.band{padding:24px max(4vw,16px)}.wrap{max-width:1240px;margin:auto}
+.top{background:var(--cob);color:#fff;padding-block:20px 18px}
+.top p{margin-top:8px;max-width:none}
+.zone{background:var(--zone)}
+button,select,input{font:inherit;color:inherit}
+button,select,input[type=text]{min-height:44px;border:1px solid var(--line);border-radius:6px;background:var(--card);padding:0 14px}
+select,input[type=text]{width:100%}
+button{cursor:pointer}button:hover{border-color:var(--cobink)}
+button:disabled{opacity:.45;cursor:default}
+:focus-visible{outline:3px solid var(--cobink);outline-offset:2px}
+.pri{background:var(--cob);color:#fff;border-color:var(--cob);font-weight:600}
+[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.ctl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:10px 18px;align-items:center}.ctl h2{font-size:17px}.ctl>.fields,.ctl>p{grid-column:2}.ctlb{padding-block:16px}
+.fields{display:flex;flex-wrap:wrap;gap:12px;align-items:end}
+.fields label{display:grid;gap:4px;font-size:14px;color:var(--mut);flex:1 1 150px;max-width:300px}
+.fields label *{color:var(--ink);font-size:16px}
+input[type=range]{accent-color:var(--cob);height:44px;width:100%}
+.main{display:grid;grid-template-columns:minmax(0,1.75fr) minmax(0,1fr);gap:24px;align-items:start}
+.stage{display:grid;gap:22px}
+.hd{display:flex;flex-wrap:wrap;gap:4px 14px;align-items:baseline;margin-bottom:8px}
+.hd span{font-size:14px;color:var(--mut)}
+.frames{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.tile{text-align:left;display:grid;gap:5px;align-content:start;padding:10px;border:1px solid var(--line);border-radius:6px;background:var(--card);font-size:14px;line-height:1.35;position:relative;min-height:0}
+.frame{min-height:132px}
+.tile b{font-size:16px}.tile small{font-size:13px;color:var(--mut)}
+.tile.view{border-color:var(--cobink);box-shadow:inset 0 0 0 1px var(--cobink)}
+.tile.dirty{background:var(--hotbg)}
+.empty{border-style:dashed}
+.on{outline:3px solid var(--ink);outline-offset:1px;z-index:2}
+.mini{display:block;height:12px;position:relative;background:var(--zone);border:1px solid var(--line);overflow:hidden}
+.mini i{position:absolute;top:0;bottom:0;background:var(--rec);border-left:1px solid var(--card)}
+.mini i.dead{background:repeating-linear-gradient(45deg,var(--mut) 0 2px,transparent 2px 5px)}
+.hotx{color:var(--hot);font-weight:600}
+.books{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px 16px;margin:0 0 10px;font-size:13px}
+.books>div{display:grid;grid-template-rows:auto 54px;align-content:start;gap:5px}
+.books strong{display:block;font-weight:500;color:var(--mut)}
+.idxtbl{border-collapse:collapse;font-size:13px;font-variant-numeric:tabular-nums;background:var(--card);border:1px solid var(--line);border-radius:4px;overflow:hidden;width:max-content}
+.idxtbl th,.idxtbl td{padding:2px 10px;text-align:center;border:1px solid var(--line);white-space:nowrap;height:25px}
+.idxtbl th{background:var(--cob);color:#fff;font-weight:600}
+.idxtbl .lbl{background:var(--zone);color:var(--mut);font-weight:500}
+.idxtbl td.on,.idxtbl th.on{outline:2px solid var(--ink);outline-offset:-2px}
+.disk{display:grid;grid-template-columns:repeat(auto-fit,minmax(72px,1fr));gap:8px}.disk .tile{padding-inline:8px}
+.slots{position:relative;z-index:1;display:flex;flex-wrap:wrap;gap:6px}
+.cell{display:grid;gap:1px;text-align:left;border:1px solid var(--line);border-radius:4px;background:var(--card);padding:6px 9px;font-size:13px;line-height:1.4;min-height:0}
+.cell b{font-size:14px}.cell.sel{border-color:var(--cobink);box-shadow:inset 0 0 0 1px var(--cobink)}
+.cell.gone{border-style:dashed;color:var(--mut)}
+.cell .mono{font-size:13px;color:var(--mut)}
+#wires,#pool-wires{display:block;width:100%;height:46px;overflow:visible}
+.bar{position:relative;height:72px;border:1px solid var(--ink);background:var(--card)}
+.bar>*{position:absolute;top:0;bottom:0;overflow:hidden;padding:0;display:grid;place-content:center;text-align:center;font-size:13px;line-height:1.3;white-space:nowrap}
+.bar .r{background:var(--rec);color:#fff;border:0;border-left:2px solid var(--card);border-radius:0;min-height:0}
+.bar .dir{background:var(--ink);color:var(--bg);font-size:12px}
+.bar .dead{color:var(--ink);background:repeating-linear-gradient(45deg,var(--line) 0 3px,transparent 3px 9px)}
+.bar .dead span{background:var(--card);padding:0 5px}
+.bar .fr{color:var(--mut)}
+.bar .sel{box-shadow:inset 0 0 0 3px var(--ink)}
+.axis{position:relative;height:22px;font-size:13px;color:var(--mut)}
+.axis span{position:absolute;white-space:nowrap}
+.sum{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr));gap:14px 22px}
+.sum .num{font-size:30px;color:var(--cobink);margin:4px 0;overflow-wrap:anywhere}
+.sum p{font-size:15px}
+.side{position:sticky;top:12px;display:grid;gap:10px}
+pre{margin:0;padding:10px 0;overflow:auto;max-height:min(62vh,620px);border:1px solid var(--line);border-radius:6px;background:var(--card);font-size:13px;line-height:1.6;tab-size:2}
+pre div{padding:0 12px;width:max-content;min-width:100%}
+pre .cur{background:var(--cob);color:#fff}
+.map p{max-width:none}
+.stack{font-size:14px;color:var(--mut);overflow-wrap:anywhere}
+.stack b{color:var(--ink)}
+.player{position:sticky;bottom:0;z-index:9;background:var(--ink);color:var(--bg);padding:10px max(4vw,16px)}
+.player .wrap{display:grid;grid-template-columns:auto minmax(0,1fr);gap:8px 18px;align-items:center}
+.player button,.player select{background:transparent;border-color:currentColor;color:inherit;width:auto}
+.player option{color:#000;background:#fff}
+.player .pri{background:var(--cob);color:#fff;border-color:var(--cob);min-width:76px}
+#say{font-size:16px;line-height:1.45;min-height:2.9em;max-width:none}
+#say b{font-variant-numeric:tabular-nums}
+#prog{grid-column:1/-1;width:100%;margin:0;height:20px;accent-color:#7d97ff}
+.out{padding:10px 12px;border:1px solid var(--line);border-radius:6px;background:var(--card);font-size:15px;overflow-wrap:anywhere}
+.out.bad{background:var(--hotbg)}
+.ghost{position:fixed;z-index:20;pointer-events:none;background:var(--cob);color:#fff;border:2px solid #fff;border-radius:6px;padding:6px 10px;font-size:14px;font-weight:600;white-space:nowrap}
+.map{display:grid;gap:6px;margin-top:14px}
+.map div{display:grid;grid-template-columns:minmax(0,13em) minmax(0,1fr);gap:4px 18px;padding:12px 14px;background:var(--card);border:1px solid var(--line)}
+.map div.todo{border-style:dashed;background:transparent;color:var(--mut)}
+@media(max-width:900px){.main{grid-template-columns:minmax(0,1fr)}.side{position:static}pre{max-height:320px}.player .wrap{grid-template-columns:minmax(0,1fr)}.player .row{order:2}#prog{order:1}}
+@media(max-width:700px){.ctl{grid-template-columns:minmax(0,1fr)}.ctl>.fields,.ctl>p{grid-column:1}}
+@media(max-width:560px){.books{grid-template-columns:1fr 1fr}.tile{padding:8px}.frame{min-height:150px}.map div{grid-template-columns:1fr}.player button,.player select{padding:0 10px}.band{padding-block:20px}}
+</style>
+</head>
+<body>
+<header class="band top"><div class="wrap">
+<h1>minidb 儲存層</h1>
+</div></header>
+
+<section class="band zone ctlb"><div class="wrap ctl">
+<h2>情境</h2>
+<div class="row" id="scen"></div>
+<h2>操作</h2>
+<div class="row" id="ops"></div>
+<div class="fields">
+<label id="lp">頁號<select id="f-page"></select></label>
+<label id="ls">slot<select id="f-slot"></select></label>
+<label id="lt">內容<input type="text" id="f-text" maxlength="40" value="course:go101" autocomplete="off"></label>
+<label id="ll"><span id="lenlab"></span><input type="range" id="f-len" min="40" max="1600" step="20" value="800"></label>
+<button class="pri" id="go" type="button">執行</button>
+<button id="reset" type="button">重設</button>
+</div>
+<p id="ophelp" style="font-size:14px;color:var(--hot)" hidden></p>
+</div></section>
+
+<main class="band"><div class="wrap main">
+<div class="stage">
+<section>
+<div class="hd"><h2>Buffer Pool</h2><span id="stats"></span></div>
+<div class="books"><div id="lru" data-k="lru"></div><div id="table" data-k="table"></div><div id="free" data-k="free"></div></div>
+<div class="frames" id="frames"></div>
+<svg id="pool-wires" aria-hidden="true"></svg>
+<div class="disk" id="disk"></div>
+<div class="hd" style="margin:6px 0 0"><span>▲ 磁碟檔案</span></div>
+</section>
+<section>
+<div class="hd"><h2 id="pt"></h2><span id="ps"></span></div>
+<div class="slots" id="slots"></div>
+<svg id="wires" aria-hidden="true"></svg>
+<div class="bar" id="bar"></div>
+<div class="axis" id="axis"></div>
+</section>
+</div>
+<aside class="side">
+<div class="stack" id="stack"></div>
+<pre id="code" tabindex="0" aria-label="目前執行的 Go 程式"></pre>
+<div class="out" id="out" role="status"></div>
+</aside>
+</div></main>
+
+<div class="player"><div class="wrap">
+<div class="row">
+<button id="prev" type="button">上一步</button><button id="play" class="pri" type="button">播放</button><button id="next" type="button">下一步</button>
+<select id="speed" aria-label="播放速度"><option value="3400">慢</option><option value="2200" selected>一般</option><option value="1100">快</option></select>
+</div>
+<p id="say"></p>
+<input type="range" id="prog" min="0" value="0" aria-label="步驟進度">
+</div></div>
+
+<section class="band zone"><div class="wrap">
+<h2 id="lt2" style="margin-bottom:14px"></h2>
+<div class="sum" id="sum"></div>
+</div></section>
+
+<section class="band"><div class="wrap">
+<h2>架構層級</h2>
+<div class="map">
+<div class="todo"><h3>B+ Tree（Day 11+）</h3><p>依 key 定位 (頁號, slot)</p></div>
+<div><h3>Buffer Pool（Day 10）</h3><p>記憶體快取、pin、LRU 換出、dirty 寫回</p></div>
+<div><h3>Slotted Page（Day 9）</h3><p>頁內變長紀錄與穩定 slot 編號</p></div>
+<div><h3>Pager（Day 8）</h3><p>4KB 頁檔讀寫與 free list</p></div>
+<div class="todo"><h3>WAL（Day 18+）</h3><p>當機復原與寫前日誌</p></div>
+</div>
+</div></section>
+
+<script>
+{
+const CODE={
+"find": [
+"func find(pool *Pool, id page.PageID, slot int) ([]byte, error) {",
+"\tf, err := pool.FetchPage(id)",
+"\tif err != nil {",
+"\t\treturn nil, err",
+"\t}",
+"\tsp := page.LoadSlottedPage(f.Data())",
+"\trec, err := sp.Get(slot)",
+"\tpool.UnpinPage(id, false)",
+"\treturn rec, err",
+"}"
+],
+"write": [
+"func write(pool *Pool, id page.PageID, rec []byte) (int, error) {",
+"\tf, err := pool.FetchPage(id)",
+"\tif err != nil {",
+"\t\treturn 0, err",
+"\t}",
+"\tsp := page.LoadSlottedPage(f.Data())",
+"\tslot, err := sp.Insert(rec)",
+"\tpool.UnpinPage(id, err == nil)",
+"\treturn slot, err",
+"}"
+],
+"remove": [
+"func remove(pool *Pool, id page.PageID, slot int) error {",
+"\tf, err := pool.FetchPage(id)",
+"\tif err != nil {",
+"\t\treturn err",
+"\t}",
+"\tsp := page.LoadSlottedPage(f.Data())",
+"\terr = sp.Delete(slot)",
+"\tpool.UnpinPage(id, err == nil)",
+"\treturn err",
+"}"
+],
+"compact": [
+"func compact(pool *Pool, id page.PageID) error {",
+"\tf, err := pool.FetchPage(id)",
+"\tif err != nil {",
+"\t\treturn err",
+"\t}",
+"\tsp := page.LoadSlottedPage(f.Data())",
+"\tsp.Compact()",
+"\treturn pool.UnpinPage(id, true)",
+"}"
+],
+"addPage": [
+"func addPage(pool *Pool) (page.PageID, error) {",
+"\tf, err := pool.NewPage()",
+"\tif err != nil {",
+"\t\treturn 0, err",
+"\t}",
+"\tpage.NewSlottedPage(f.Data())",
+"\treturn f.ID(), pool.UnpinPage(f.ID(), true)",
+"}"
+],
+"FetchPage": [
+"func (p *Pool) FetchPage(id page.PageID) (*Frame, error) {",
+"\tp.mu.Lock()",
+"\tdefer p.mu.Unlock()",
+"\tif i, ok := p.table[id]; ok {",
+"\t\tp.stats.Hits++",
+"\t\tp.lru.remove(i)",
+"\t\tp.frames[i].pins++",
+"\t\treturn p.frames[i], nil",
+"\t}",
+"\tp.stats.Misses++",
+"\ti, err := p.takeFrame()",
+"\tif err != nil {",
+"\t\treturn nil, err",
+"\t}",
+"\tf := p.frames[i]",
+"\tif err := p.store.ReadPage(id, f.data); err != nil {",
+"\t\tp.free = append(p.free, i)",
+"\t\treturn nil, err",
+"\t}",
+"\tf.id = id",
+"\tf.pins = 1",
+"\tf.dirty = false",
+"\tp.table[id] = i",
+"\treturn f, nil",
+"}"
+],
+"takeFrame": [
+"func (p *Pool) takeFrame() (int, error) {",
+"\tif n := len(p.free); n > 0 {",
+"\t\ti := p.free[n-1]",
+"\t\tp.free = p.free[:n-1]",
+"\t\treturn i, nil",
+"\t}",
+"\ti, ok := p.lru.victim()",
+"\tif !ok {",
+"\t\treturn 0, ErrNoFreeFrame",
+"\t}",
+"\tf := p.frames[i]",
+"\tif err := p.writeBack(f); err != nil {",
+"\t\tp.lru.add(i)",
+"\t\treturn 0, err",
+"\t}",
+"\tdelete(p.table, f.id)",
+"\tp.stats.Evictions++",
+"\treturn i, nil",
+"}"
+],
+"writeBack": [
+"func (p *Pool) writeBack(f *Frame) error {",
+"\tif !f.dirty {",
+"\t\treturn nil",
+"\t}",
+"\tif err := p.store.WritePage(f.id, f.data); err != nil {",
+"\t\treturn err",
+"\t}",
+"\tf.dirty = false",
+"\tp.stats.Writes++",
+"\treturn nil",
+"}"
+],
+"UnpinPage": [
+"func (p *Pool) UnpinPage(id page.PageID, dirty bool) error {",
+"\tp.mu.Lock()",
+"\tdefer p.mu.Unlock()",
+"\ti, ok := p.table[id]",
+"\tif !ok || p.frames[i].pins == 0 {",
+"\t\treturn fmt.Errorf(\"%w: %d\", ErrNotPinned, id)",
+"\t}",
+"\tf := p.frames[i]",
+"\tif dirty {",
+"\t\tf.dirty = true",
+"\t}",
+"\tf.pins--",
+"\tif f.pins == 0 {",
+"\t\tp.lru.add(i)",
+"\t}",
+"\treturn nil",
+"}"
+],
+"NewPage": [
+"func (p *Pool) NewPage() (*Frame, error) {",
+"\tp.mu.Lock()",
+"\tdefer p.mu.Unlock()",
+"\ti, err := p.takeFrame()",
+"\tif err != nil {",
+"\t\treturn nil, err",
+"\t}",
+"\tid, err := p.store.Allocate()",
+"\tif err != nil {",
+"\t\tp.free = append(p.free, i)",
+"\t\treturn nil, err",
+"\t}",
+"\tf := p.frames[i]",
+"\tclear(f.data)",
+"\tf.id = id",
+"\tf.pins = 1",
+"\tf.dirty = false",
+"\tp.table[id] = i",
+"\treturn f, nil",
+"}"
+],
+"FlushAll": [
+"func (p *Pool) FlushAll() error {",
+"\tp.mu.Lock()",
+"\tdefer p.mu.Unlock()",
+"\tfor _, i := range p.table {",
+"\t\tif err := p.writeBack(p.frames[i]); err != nil {",
+"\t\t\treturn err",
+"\t\t}",
+"\t}",
+"\treturn p.store.Sync()",
+"}"
+],
+"Insert": [
+"func (p *SlottedPage) Insert(rec []byte) (int, error) {",
+"\tn := p.numSlots()",
+"\tslot := -1",
+"\tfor i := 0; i < n; i++ {",
+"\t\tif off, _ := p.slot(i); off == 0 {",
+"\t\t\tslot = i",
+"\t\t\tbreak",
+"\t\t}",
+"\t}",
+"\tneed := len(rec)",
+"\tif slot < 0 {",
+"\t\tneed += slotSize",
+"\t}",
+"\tif need > p.FreeSpace() {",
+"\t\treturn 0, ErrPageFull",
+"\t}",
+"\toff := p.freeEnd() - len(rec)",
+"\tcopy(p.buf[off:], rec)",
+"\tp.setFreeEnd(off)",
+"\tif slot < 0 {",
+"\t\tslot = n",
+"\t\tp.setNumSlots(n + 1)",
+"\t}",
+"\tp.setSlot(slot, off, len(rec))",
+"\treturn slot, nil",
+"}"
+],
+"Get": [
+"func (p *SlottedPage) Get(slot int) ([]byte, error) {",
+"\tif slot < 0 || slot >= p.numSlots() {",
+"\t\treturn nil, fmt.Errorf(\"%w: %d\", ErrBadSlot, slot)",
+"\t}",
+"\toff, length := p.slot(slot)",
+"\tif off == 0 {",
+"\t\treturn nil, fmt.Errorf(\"%w: %d\", ErrBadSlot, slot)",
+"\t}",
+"\treturn bytes.Clone(p.buf[off : off+length]), nil",
+"}"
+],
+"Delete": [
+"func (p *SlottedPage) Delete(slot int) error {",
+"\tif slot < 0 || slot >= p.numSlots() {",
+"\t\treturn fmt.Errorf(\"%w: %d\", ErrBadSlot, slot)",
+"\t}",
+"\tif off, _ := p.slot(slot); off == 0 {",
+"\t\treturn fmt.Errorf(\"%w: %d\", ErrBadSlot, slot)",
+"\t}",
+"\tp.setSlot(slot, 0, 0)",
+"\treturn nil",
+"}"
+],
+"Compact": [
+"func (p *SlottedPage) Compact() {",
+"\tn := p.numSlots()",
+"\trecs := make([][]byte, n)",
+"\tlive := make([]bool, n)",
+"\tfor i := 0; i < n; i++ {",
+"\t\tif off, length := p.slot(i); off != 0 {",
+"\t\t\trecs[i] = bytes.Clone(p.buf[off : off+length])",
+"\t\t\tlive[i] = true",
+"\t\t}",
+"\t}",
+"\tend := PageSize",
+"\tfor i := 0; i < n; i++ {",
+"\t\tif !live[i] {",
+"\t\t\tcontinue",
+"\t\t}",
+"\t\tend -= len(recs[i])",
+"\t\tcopy(p.buf[end:], recs[i])",
+"\t\tp.setSlot(i, end, len(recs[i]))",
+"\t}",
+"\tp.setFreeEnd(end)",
+"}"
+],
+"Allocate": [
+"func (p *Pager) Allocate() (PageID, error) {",
+"\tif id := p.meta.freeHead; id != 0 {",
+"\t\tbuf := make([]byte, PageSize)",
+"\t\tif _, err := p.f.ReadAt(buf, offset(id)); err != nil {",
+"\t\t\treturn 0, err",
+"\t\t}",
+"\t\tnext := PageID(binary.LittleEndian.Uint32(buf[0:4]))",
+"\t\tp.meta.freeHead = next",
+"\t\tif err := p.writeMeta(); err != nil {",
+"\t\t\treturn 0, err",
+"\t\t}",
+"\t\tif _, err := p.f.WriteAt(make([]byte, PageSize), offset(id)); err != nil {",
+"\t\t\treturn 0, err",
+"\t\t}",
+"\t\treturn id, nil",
+"\t}",
+"\tid := PageID(p.meta.numPages)",
+"\tif _, err := p.f.WriteAt(make([]byte, PageSize), offset(id)); err != nil {",
+"\t\treturn 0, err",
+"\t}",
+"\tp.meta.numPages++",
+"\tif err := p.writeMeta(); err != nil {",
+"\t\treturn 0, err",
+"\t}",
+"\treturn id, nil",
+"}"
+]
+};
+/*ENGINE*/
+const PS=4096,NF=3;
+const u16=(b,o)=>b[o]|b[o+1]<<8,p16=(b,o,v)=>{b[o]=v&255;b[o+1]=v>>8&255};
+const u32=(b,o)=>(u16(b,o)|u16(b,o+2)<<16)>>>0,p32=(b,o,v)=>{p16(b,o,v&65535);p16(b,o+2,v>>>16)};
+const enc=new TextEncoder,dec=new TextDecoder;
+class GoErr extends Error{}
+let S,steps=null,stack=[],viewing=1;
+const clone=s=>({disk:s.disk.map(d=>d.slice()),frames:s.frames.map(f=>({...f,data:f.data.slice()})),free:[...s.free],table:{...s.table},lru:[...s.lru],stats:{...s.stats},out:s.out});
+// 記一步：執行到哪一行、發生什麼、要標出哪些東西
+const st=(line,say,on=[],fly)=>{if(steps)steps.push({s:clone(S),stack:[...stack],line,say,on,fly,view:viewing})};
+const call=(fn,body)=>{stack.push(fn);try{return body()}finally{stack.pop()}};
+const newPool=()=>({frames:Array.from({length:NF},()=>({id:0,pins:0,dirty:false,data:new Uint8Array(PS)})),free:[0,1,2],table:{},lru:[],stats:{h:0,m:0,e:0,w:0},out:null});
+const numSlots=b=>u16(b,0),freeEnd=b=>u16(b,2),slotAt=(b,i)=>[u16(b,4+i*4),u16(b,6+i*4)];
+const setSlot=(b,i,o,l)=>{p16(b,4+i*4,o);p16(b,6+i*4,l)};
+const freeSpace=b=>freeEnd(b)-(4+numSlots(b)*4);
+
+// ---- Pager ----
+const allocate=()=>call('Allocate',()=>{
+  const m=S.disk[0],id=u32(m,20);
+  if(id){
+    st('if id := p.meta.freeHead; id != 0',`meta 頁的 freeHead 是 ${id}：檔案裡有空頁可以重用，不用把檔案變長。`,['d0','d'+id]);
+    const next=u32(S.disk[id],0);p32(m,20,next);
+    st('p.meta.freeHead = next',`把第 ${id} 頁從 free list 拿下來，freeHead 變成 ${next}${next?'':'（沒有空頁了）'}，立刻寫回第 0 頁。`,['d0']);
+    S.disk[id]=new Uint8Array(PS);
+    st('p.f.WriteAt(make([]byte, PageSize), offset(id)); err != nil {#1',`第 ${id} 頁清成全 0 再交出去。`,['d'+id]);
+    return id;
+  }
+  const n=u32(m,16);S.disk[n]=new Uint8Array(PS);
+  st('id := PageID(p.meta.numPages)',`沒有空頁，在檔案最後面加一頁 0：第 ${n} 頁，從第 ${n*PS} byte 開始。`,['d'+n]);
+  p32(m,16,n+1);
+  st('p.meta.numPages++',`numPages 變成 ${n+1}，寫回第 0 頁。`,['d0']);
+  return n;
+});
+
+// ---- Buffer Pool ----
+const writeBack=i=>call('writeBack',()=>{
+  const f=S.frames[i];
+  if(!f.dirty){st('if !f.dirty {',`第 ${f.id} 頁沒改過，磁碟上已經有一樣的內容，不用寫。`,['f'+i]);return}
+  S.disk[f.id].set(f.data);
+  st('p.store.WritePage(f.id, f.data)',`第 ${f.id} 頁是 dirty，把記憶體的內容寫回檔案第 ${f.id*PS} byte。`,['f'+i,'d'+f.id],['f'+i,'d'+f.id,`第 ${f.id} 頁`]);
+  f.dirty=false;S.stats.w++;
+  st('f.dirty = false','寫成功了，才能清掉 dirty。',['f'+i]);
+});
+const takeFrame=()=>call('takeFrame',()=>{
+  if(S.free.length){const i=S.free.pop();st('p.free = p.free[:n-1]',`有空格，拿 frame ${i} 來用。`,['f'+i,'free']);return i}
+  if(!S.lru.length){st('return 0, ErrNoFreeFrame','LRU 隊伍是空的：每一格都被 pin 住，沒有頁可以換出。',['lru','f0','f1','f2']);throw new GoErr('ErrNoFreeFrame')}
+  const i=S.lru.shift(),f=S.frames[i];
+  st('i, ok := p.lru.victim()',`沒有空格了。LRU 隊伍最前面是 frame ${i}：裡面的第 ${f.id} 頁最久沒用，換出它。`,['f'+i,'lru']);
+  writeBack(i);
+  delete S.table[f.id];S.stats.e++;
+  st('delete(p.table, f.id)',`從 page table 刪掉第 ${f.id} 頁，frame ${i} 騰出來了。`,['f'+i,'table']);
+  return i;
+});
+const fetchPage=id=>call('FetchPage',()=>{
+  if(id in S.table){
+    const i=S.table[id],f=S.frames[i];
+    S.stats.h++;
+    st('if i, ok := p.table[id]; ok {',`查 page table：第 ${id} 頁在 frame ${i}。命中，完全不用碰磁碟。`,['t'+id,'f'+i]);
+    S.lru=S.lru.filter(x=>x!==i);f.pins++;
+    st('p.frames[i].pins++',`離開 LRU 隊伍，pins 變成 ${f.pins}：有人在用，不准換出。`,['f'+i,'lru']);
+    return i;
+  }
+  S.stats.m++;
+  st('p.stats.Misses++',`page table 裡沒有第 ${id} 頁。沒命中，要從磁碟讀，先找一格放它。`,['table','d'+id]);
+  const i=takeFrame(),f=S.frames[i];
+  f.data.set(S.disk[id]);
+  st('p.store.ReadPage(id, f.data)',`從檔案第 ${id} × 4096 = ${id*PS} byte 開始，讀 4096 bytes 進 frame ${i}。`,['d'+id,'f'+i],['d'+id,'f'+i,`第 ${id} 頁`]);
+  Object.assign(f,{id,pins:1,dirty:false});S.table[id]=i;
+  st('p.table[id] = i',`登記：第 ${id} 頁在 frame ${i}，pins = 1。`,['t'+id,'f'+i]);
+  return i;
+});
+const newPage=()=>call('NewPage',()=>{
+  st('i, err := p.takeFrame()','先拿到一格，再去配置頁。順序反了，拿不到格子時會浪費一頁磁碟空間。',['free','lru']);
+  const i=takeFrame(),id=allocate(),f=S.frames[i];
+  f.data.fill(0);Object.assign(f,{id,pins:1,dirty:false});S.table[id]=i;viewing=id;
+  st('clear(f.data)',`frame ${i} 還留著上一頁的內容，先清成 0，再登記成第 ${id} 頁。`,['f'+i,'t'+id]);
+  return i;
+});
+const unpin=(id,dirty)=>call('UnpinPage',()=>{
+  const i=S.table[id],f=S.frames[i];
+  if(i===undefined||!f.pins){st('return fmt.Errorf("%w: %d", ErrNotPinned, id)',`第 ${id} 頁沒有被 pin 住。`,[]);throw new GoErr('ErrNotPinned')}
+  if(dirty){f.dirty=true;st('f.dirty = true',`改過內容，標成 dirty。磁碟上的第 ${id} 頁還是舊的，之後才寫回。`,['f'+i,'d'+id])}
+  f.pins--;
+  if(!f.pins)S.lru.push(i);
+  st('f.pins--',f.pins?`pins 變成 ${f.pins}，還有人在用，所以不排進 LRU。`:`用完了，pins 變成 0，frame ${i} 排到 LRU 隊尾。頁還留在記憶體，下次會命中。`,['f'+i,'lru']);
+});
+const flushAll=()=>call('FlushAll',()=>{
+  st('for _, i := range p.table {','檢查記憶體裡的每一頁，dirty 的就寫回。',['table']);
+  for(const id in S.table)writeBack(S.table[id]);
+  S.out={ok:1,t:'dirty 頁都寫回磁碟了。'};
+  st('return p.store.Sync()','最後 fsync 一次。現在當機也不會丟資料。',[]);
+});
+
+// ---- Slotted page（在 frame 的 data 上操作） ----
+const chk=(fn,b,id,slot)=>{
+  const n=numSlots(b),e='return '+(fn==='Get'?'nil, ':'')+'fmt.Errorf("%w: %d", ErrBadSlot, slot)';
+  if(slot>=n){st(e,`這一頁只有 ${n} 個 slot，沒有 slot ${slot}。`,[]);throw new GoErr('ErrBadSlot')}
+  if(!slotAt(b,slot)[0]){st(e+'#1',`slot ${slot} 的 offset 是 0，代表已經刪除。`,['s'+slot]);throw new GoErr('ErrBadSlot')}
+};
+const get=(b,id,slot)=>call('Get',()=>{
+  chk('Get',b,id,slot);
+  const [o,l]=slotAt(b,slot);
+  st('off, length := p.slot(slot)',`看目錄：slot ${slot} 在頁內第 4 + ${slot} × 4 = ${4+slot*4} byte，裡面寫著 offset = ${o}、length = ${l}。`,['s'+slot]);
+  const r=b.slice(o,o+l);S.out={ok:1,t:`找到 (${id},${slot})：${label(r)}（${l} bytes）`};
+  st('return bytes.Clone(p.buf[off : off+length]), nil',`切出第 ${o} 到 ${o+l} byte，複製一份交出去。`,['r'+slot,'out'],['r'+slot,'out',label(r)]);
+  return r;
+});
+const insert=(b,id,r)=>call('Insert',()=>{
+  const n=numSlots(b);let slot=-1;
+  for(let i=0;i<n;i++)if(!slotAt(b,i)[0]){slot=i;break}
+  st('slot := -1',slot<0?`找有沒有刪掉的 slot：${n} 個都在用，要開一格新的，多付 4 bytes。`:`slot ${slot} 是刪掉的，可以重用，不用多付 4 bytes。`,slot<0?[]:['s'+slot]);
+  const need=r.length+(slot<0?4:0),fs=freeSpace(b);
+  if(need>fs){st('return 0, ErrPageFull',`需要 ${need} bytes，連續空閒只有 ${fs}。放不下，而且這一頁一個 byte 都沒動。`,['free0']);throw new GoErr('ErrPageFull')}
+  st('if need > p.FreeSpace() {',`需要 ${need} bytes，連續空閒有 ${fs}，放得下。`,['free0']);
+  const o=freeEnd(b)-r.length;b.set(r,o);p16(b,2,o);
+  if(slot<0){slot=n;p16(b,0,n+1)}
+  setSlot(b,slot,o,r.length);
+  st('copy(p.buf[off:], rec)',`紀錄從尾端往前放：${o+r.length} − ${r.length} = ${o}，複製到第 ${o} byte。`,['r'+slot],['go','r'+slot,label(r)]);
+  S.out={ok:1,t:`寫入成功，地址是 (${id},${slot})。`};
+  st('p.setSlot(slot, off, len(rec))',`在目錄記下 slot ${slot}：offset = ${o}、length = ${r.length}。freeEnd 也往前移到 ${o}。`,['s'+slot,'hdr']);
+  return slot;
+});
+const del=(b,id,slot)=>call('Delete',()=>{
+  chk('Delete',b,id,slot);
+  const [,l]=slotAt(b,slot);setSlot(b,slot,0,0);
+  S.out={ok:1,t:`已刪除 (${id},${slot})。`};
+  st('p.setSlot(slot, 0, 0)',`只把 slot ${slot} 的 offset 改成 0。那 ${l} bytes 還躺在頁裡變成洞，連續空閒還是 ${freeSpace(b)}。`,['s'+slot]);
+});
+const compactPage=(b,id)=>call('Compact',()=>{
+  const n=numSlots(b),recs=[],before=freeSpace(b);
+  for(let i=0;i<n;i++){const [o,l]=slotAt(b,i);if(o)recs[i]=b.slice(o,o+l)}
+  st('recs[i] = bytes.Clone(p.buf[off : off+length])','先把活著的紀錄都複製出來，免得搬的時候互相蓋掉。',Object.keys(recs).map(i=>'r'+i));
+  let end=PS;
+  for(let i=0;i<n;i++){
+    if(!recs[i])continue;
+    end-=recs[i].length;b.set(recs[i],end);setSlot(b,i,end,recs[i].length);
+    // 只更新要呈現的狀態；freeEnd 跟 Go 一樣最後才改
+    st('p.setSlot(i, end, len(recs[i]))',`slot ${i} 的紀錄放到第 ${end} byte。編號不變，只改 offset。`,['s'+i,'r'+i]);
+  }
+  p16(b,2,end);
+  S.out={ok:1,t:`整理完成，連續空閒從 ${before} 變成 ${freeSpace(b)} bytes。`};
+  st('p.setFreeEnd(end)',`freeEnd = ${end}。洞都併回中間，連續空閒從 ${before} 變成 ${freeSpace(b)} bytes。`,['hdr','free0']);
+});
+const label=r=>dec.decode(r).replace(/\.+$/,'')||'（空）';
+
+// ---- 五個把它們串起來的函式，加上展示用的操作 ----
+const LOAD='sp := page.LoadSlottedPage(f.Data())';
+const withPage=(fn,id,body)=>call(fn,()=>{
+  viewing=id;S.out=null;
+  st('f, err := pool.FetchPage(id)',`先跟 Buffer Pool 借第 ${id} 頁。`,['d'+id]);
+  let i;try{i=fetchPage(id)}catch(e){fail(e);return}
+  st(LOAD,`拿到的就是 frame ${i} 的記憶體，把這 4096 bytes 當成 slotted page 來看。`,['f'+i,'hdr']);
+  return body(S.frames[i].data);
+});
+const HELP={ErrNoFreeFrame:'先放掉一頁（unpin）才能再借。',ErrPageFull:'可以先整理這一頁，或寫到別頁。',ErrBadSlot:'這個地址沒有資料。'};
+const fail=e=>{if(!(e instanceof GoErr))throw e;S.out={ok:0,t:`${e.message}：${HELP[e.message]||''}`}};
+const attempt=f=>{try{return [f(),true]}catch(e){fail(e);return [undefined,false]}};
+const OPS={
+  find:(id,slot)=>withPage('find',id,b=>{const [r]=attempt(()=>get(b,id,slot));unpin(id,false);return r}),
+  write:(id,slot,r)=>withPage('write',id,b=>{const [s,ok]=attempt(()=>insert(b,id,r));unpin(id,ok);return s}),
+  remove:(id,slot)=>withPage('remove',id,b=>{const [,ok]=attempt(()=>del(b,id,slot));unpin(id,ok)}),
+  compact:id=>withPage('compact',id,b=>{compactPage(b,id);unpin(id,true)}),
+  addPage:()=>call('addPage',()=>{
+    S.out=null;let i;try{i=newPage()}catch(e){fail(e);return}
+    const f=S.frames[i];p16(f.data,0,0);p16(f.data,2,PS);
+    S.out={ok:1,t:`新的一頁是第 ${f.id} 頁，可以開始寫資料。`};
+    st('page.NewSlottedPage(f.Data())','寫下空的 header：numSlots = 0、freeEnd = 4096。',['f'+i,'hdr']);
+    unpin(f.id,true);return f.id}),
+  flush:()=>{flushAll()},
+  hold:id=>{viewing=id;S.out=null;const [,ok]=attempt(()=>fetchPage(id));if(ok)S.out={ok:0,t:`第 ${id} 頁被借走，還沒還。`};st('',ok?`故意不還：第 ${id} 頁一直被 pin 住。`:'借不到。',ok?['f'+S.table[id]]:[])},
+  release:id=>{viewing=id;S.out=null;attempt(()=>unpin(id,false))},
+  crash:()=>{
+    const lost=S.frames.filter(f=>S.table[f.id]!==undefined&&f.dirty).map(f=>f.id);
+    const o=S.stats;Object.assign(S,newPool());S.stats=o;
+    S.out={ok:0,t:lost.length?`第 ${lost.join('、')} 頁還沒寫回的修改不見了。`:'記憶體清空，但沒有 dirty 頁，所以沒丟資料。'};
+    st('','程式當掉，記憶體全部消失，只剩磁碟上的內容。'+(lost.length?`第 ${lost.join('、')} 頁的修改還沒寫回，救不回來。第 18 天的 WAL 就是要解決這件事。`:''),['f0','f1','f2'])}
+};
+const mk=(t,n)=>{const e=enc.encode(t),r=new Uint8Array(Math.max(n,e.length)).fill(46);r.set(e);return r};
+const init=()=>{
+  steps=null;const meta=new Uint8Array(PS);
+  meta.set(enc.encode('MINIDBPG'));p32(meta,8,1);p32(meta,12,PS);p32(meta,16,7);p32(meta,20,6);
+  S={disk:[meta,...Array.from({length:6},()=>new Uint8Array(PS))],...newPool()};
+  for(let i=1;i<6;i++)p16(S.disk[i],2,PS);
+  [[1,'course:db101',500],[1,'course:os201',700],[1,'course:ai301',300],[2,'student:amy',900],[2,'student:ben',900],[2,'student:cat',900],[2,'student:dan',900],
+   [3,'enroll:1',640],[4,'course:ml410',420],[4,'course:net220',760],[4,'course:web150',560],[5,'student:eve',1200]].forEach(([p,t,n])=>OPS.write(p,0,mk(t,n)));
+  OPS.remove(2,1);OPS.flush();
+  Object.assign(S,newPool());
+  OPS.find(1,0);OPS.write(3,0,mk('enroll:2',640));OPS.find(2,0);
+  S.stats={h:0,m:0,e:0,w:0};S.out=null;
+};
+/*END*/
+
+const SC=[
+ ['換出一頁再讀','找 (4,1)：不在記憶體，換出最久沒用的第 1 頁。',()=>{OPS.find(4,1)}],
+ ['命中','找 (2,0)：頁已經在記憶體。',()=>{OPS.find(2,0)}],
+ ['換出 dirty 頁','連續讀第 4、5 頁，第 3 頁改過，換出前要先寫回。',()=>{OPS.find(4,1);OPS.find(5,0)}],
+ ['寫入','在第 1 頁加一筆 800 bytes 的紀錄。',()=>{OPS.write(1,0,mk('course:go101',800))}],
+ ['刪除並重用 slot','刪掉 (1,1)，再寫一筆，會拿到同一個 slot。',()=>{OPS.remove(1,1);OPS.write(1,0,mk('course:go101',600))}],
+ ['放不下就整理','第 2 頁有洞但不連續：先失敗，整理後就放得下。',()=>{const r=mk('student:fay',800);OPS.write(2,0,r);OPS.compact(2);OPS.write(2,0,r)}],
+ ['全部被 pin 住','三頁都借走不還，第四頁就借不到。',()=>{OPS.hold(1);OPS.hold(2);OPS.hold(3);OPS.find(4,1);OPS.release(1);OPS.find(4,1)}],
+ ['當機','寫入後還沒寫回就當機，資料不見了。',()=>{OPS.write(1,0,mk('course:go101',400));OPS.crash();OPS.find(1,3)}],
+];
+const OP=[['find','找',1,1,0,'用地址讀一筆資料。'],['write','寫',1,0,1,'放進指定的頁，slot 由程式決定。'],['remove','刪',1,1,0,'只標記 slot，不搬資料。'],['compact','整理一頁',1,0,0,'把刪除留下的洞併成連續空間。'],['addPage','新增一頁',0,0,0,'優先重用 free list 裡的空頁。'],['flush','全部寫回',0,0,0,'FlushAll：把 dirty 頁寫回磁碟。'],['hold','借著不還',1,0,0,'只 FetchPage，不 UnpinPage。'],['release','還一頁',1,0,0,'對借著不還的頁呼叫 UnpinPage。'],['crash','當機',0,0,0,'清空記憶體，只留磁碟上的內容。']];
+
+const $=i=>document.getElementById(i),esc=s=>String(s).replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
+const calm=matchMedia('(prefers-reduced-motion:reduce)');
+let list=[],at=0,timer=0,op='find',view=4,sel=1,scen=0,follow=false;
+const pages=s=>s.disk.length,isFree=(s,id)=>{const seen=[];let n=u32(s.disk[0],20);while(n&&!seen.includes(n)){seen.push(n);n=u32(s.disk[n],0)}return seen.includes(id)};
+const bytes=(s,id)=>id in s.table?s.frames[s.table[id]].data:s.disk[id];
+// 一頁裡的紀錄與洞，依位置排好
+const layout=b=>{
+  const n=Math.min(numSlots(b),1023),live=[],out=[];
+  for(let i=0;i<n;i++){const [o,l]=slotAt(b,i);if(o)live.push({i,o,l})}
+  live.sort((a,c)=>a.o-c.o);let p=freeEnd(b)||PS;
+  for(const r of live){if(r.o>p)out.push({o:p,l:r.o-p});out.push(r);p=Math.max(p,r.o+r.l)}
+  if(p<PS)out.push({o:p,l:PS-p});return out};
+const pc=n=>n/PS*100+'%';
+const mini=b=>`<span class="mini">${layout(b).map(x=>`<i class="${x.i===undefined?'dead':''}" style="left:${pc(x.o)};width:${pc(x.l)}"></i>`).join('')}</span>`;
+const hex=(b,o,n)=>[...b.slice(o,o+n)].map(x=>x.toString(16).padStart(2,'0')).join(' ');
+const cur=()=>list[at]?.s||S;
+
+function draw(){
+  const s=cur(),x=list[at]||{on:[],stack:[],line:'',say:''},c=s.stats,old=new Map;
+  document.querySelectorAll('[data-m]').forEach(e=>old.set(e.dataset.m,e.getBoundingClientRect()));
+  $('stats').textContent=`命中 ${c.h}　沒命中 ${c.m}　換出 ${c.e}　寫回 ${c.w}`;
+  const order=[...s.lru];
+  for(let i=0;i<NF;i++)if(!order.includes(i)&&s.table[s.frames[i].id]===i)order.push(i);
+  for(let i=0;i<NF;i++)if(!order.includes(i))order.push(i);
+  $('frames').innerHTML=order.map(i=>{
+    const f=s.frames[i],has=s.table[f.id]===i,em=s.free.includes(i);
+    if(!has)return `<div class="tile frame empty" data-k="f${i}" data-m="fm${i}"><small>frame ${i}</small><b>${em?'空':'已騰出'}</b></div>`;
+    return `<button type="button" class="tile frame${f.dirty?' dirty':''}${f.id===view?' view':''}" data-k="f${i}" data-m="fm${i}" data-v="${f.id}"><small>frame ${i}</small><b>第 ${f.id} 頁</b>${mini(f.data)}<span>pins ${f.pins}</span>${f.dirty?'<span class="hotx">dirty</span>':f.data.every((v,j)=>v===s.disk[f.id][j])?'':'<span class="hotx">未標 dirty</span>'}</button>`}).join('');
+  const idxTbl=(r1,r2,cols,empty)=>`<table class="idxtbl"><tr><td class="lbl">${r1}</td>${cols.length?cols.map(c=>`<th${c.a||''}>${c.h}</th>`).join(''):`<th>${empty}</th>`}</tr><tr><td class="lbl">${r2}</td>${cols.length?cols.map(c=>`<td${c.a||''}>${c.v}</td>`).join(''):`<td>—</td>`}</tr></table>`;
+  const tableOrder=order.filter(i=>s.table[s.frames[i].id]===i);
+  $('lru').innerHTML='<strong>LRU</strong>'+idxTbl('frame','頁',s.lru.map(i=>({h:i,v:s.frames[i].id,a:` data-m="l${i}"`})),'空');
+  $('table').innerHTML='<strong>page table</strong>'+idxTbl('頁','frame',tableOrder.map(i=>({h:s.frames[i].id,v:i,a:` data-k="t${s.frames[i].id}"`})),'空');
+  $('free').innerHTML='<strong>free</strong>'+idxTbl('frame','狀態',s.free.map(i=>({h:i,v:'空'})),'無');
+  $('disk').innerHTML=s.disk.map((b,id)=>`<button type="button" class="tile${id===view?' view':''}" data-k="d${id}" data-v="${id}"><b>第 ${id} 頁</b>${id===0?'<small>meta 頁</small>':isFree(s,id)?'<small>空頁</small>':mini(b)}<small class="mono">${id*PS}</small></button>`).join('');
+  drawPoolWires(s);
+  drawPage(s);
+  // 程式
+  const fn=x.stack.at(-1);
+  $('stack').innerHTML=x.stack.length?x.stack.map((f,i)=>i===x.stack.length-1?`<b>${f}</b>`:f).join(' → '):'展示用的操作，沒有對應的 Go 函式';
+  const [pat,nth=0]=(x.line||'').split('#'),src=CODE[fn]||[];let k=-1,cnt=0;
+  if(pat)src.some((l,i)=>l.includes(pat)&&cnt++==nth&&(k=i,true));
+  $('code').innerHTML=src.map((l,i)=>`<div class="${i===k?'cur':''}">${esc(l)||' '}</div>`).join('');
+  const ce=$('code').children[k];if(ce)$('code').scrollTop=ce.offsetTop-$('code').offsetTop-$('code').clientHeight/3;else $('code').scrollTop=0;
+  $('code').hidden=!src.length;
+  $('out').className='out'+(s.out&&!s.out.ok?' bad':'');$('out').dataset.k='out';
+  $('out').hidden=!s.out;$('out').textContent=s.out?s.out.t:'';
+  $('say').innerHTML=`<b>${at+1}/${list.length}</b>　${esc(x.say)}`;
+  $('prog').max=list.length-1;$('prog').value=at;
+  $('prev').disabled=!at;$('next').disabled=at>=list.length-1;
+  $('play').textContent=timer?'暫停':at>=list.length-1?'重播':'播放';
+  document.querySelectorAll('.on').forEach(e=>e.classList.remove('on'));
+  for(const k of x.on)document.querySelectorAll(`[data-k="${k}"]`).forEach(e=>e.classList.add('on'));
+  fields(s);
+  if(calm.matches)return;
+  document.querySelectorAll('[data-m]').forEach(e=>{const a=old.get(e.dataset.m),b=e.getBoundingClientRect();
+    if(!a)e.animate([{opacity:0},{opacity:1}],400);
+    else if(Math.abs(a.left-b.left)+Math.abs(a.width-b.width)>1&&b.width&&a.width)e.animate([{transform:`translateX(${a.left-b.left}px)`},{transform:'none'}],{duration:600,easing:'ease-in-out'})});
+}
+function drawPoolWires(s){
+  // 磁碟頁排成多列時，線會被第一列擋住，乾脆不畫
+  const tiles=$('disk').children,many=tiles[0].offsetTop!==tiles[tiles.length-1].offsetTop;
+  $('pool-wires').style.height=many?'14px':'';
+  if(many){$('pool-wires').innerHTML='';return}
+  const sv=$('pool-wires').getBoundingClientRect();
+  const defs='<defs><marker id="pa-on" viewBox="0 0 8 8" refX="6" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 1L7 4L0 7z" fill="var(--cobink)"/></marker><marker id="pa-hot" viewBox="0 0 8 8" refX="6" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 1L7 4L0 7z" fill="var(--hot)"/></marker><marker id="pa-def" viewBox="0 0 8 8" refX="6" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 1L7 4L0 7z" fill="var(--line)"/></marker></defs>';
+  const lines=s.frames.map((f,i)=>{
+    if(s.table[f.id]!==i)return '';
+    const fr=document.querySelector(`[data-k="f${i}"]`)?.getBoundingClientRect();
+    const dk=document.querySelector(`[data-k="d${f.id}"]`)?.getBoundingClientRect();
+    if(!fr||!dk)return '';
+    const x1=fr.left+fr.width/2-sv.left,y1=0,x2=dk.left+dk.width/2-sv.left,y2=Math.max(42,dk.top-sv.top-2);
+    const hot=f.dirty,on=f.id===view;
+    const col=hot?'--hot':on?'--cobink':'--line',mk=hot?'pa-hot':on?'pa-on':'pa-def',sw=on||hot?2.5:1.8;
+    return `<path d="M${x1} ${y1}C${x1} ${y2*.55} ${x2} ${y2*.45} ${x2} ${y2}" fill="none" stroke="var(${col})" stroke-width="${sw}" marker-end="url(#${mk})"/>`;
+  }).join('');
+  $('pool-wires').innerHTML=defs+lines;
+}
+function drawPage(s){
+  if(view>=pages(s))view=1;
+  const b=bytes(s,view),mem=view in s.table;
+  const cell=(cls,k,t,l,h,extra='')=>`<${k[0]==='s'?'button type="button"':'div'} class="cell ${cls}" data-k="${k}" ${extra}><b>${t}</b><span>${l}</span><span class="mono">${h}</span></${k[0]==='s'?'button':'div'}>`;
+  $('pt').textContent=`第 ${view} 頁的內容`;
+  if(!view||isFree(s,view)){
+    $('ps').textContent=view?'在 free list 裡，還沒有人用':'整個檔案的說明，由 Pager 管理';
+    $('slots').innerHTML=(view?[['下一個空頁',0,4,u32(b,0)||'0（沒有了）']]:[['magic',0,8,dec.decode(b.slice(0,8))],['version',8,4,u32(b,8)],['pageSize',12,4,u32(b,12)],['numPages',16,4,u32(b,16)],['freeHead',20,4,u32(b,20)],['root',24,4,u32(b,24)]]).map(([n,o,l,v])=>cell('','m'+o,n,`第 ${o} byte：${esc(v)}`,hex(b,o,l))).join('');
+    $('wires').innerHTML='';$('bar').innerHTML=`<span class="fr" style="left:0;right:0">其餘都是 0</span>`;$('axis').innerHTML='<span style="left:0">0</span><span style="right:0">4096</span>';locate(s);return}
+  const n=Math.min(numSlots(b),1023),fe=freeEnd(b),L=layout(b),fs=freeSpace(b),dirEnd=4+n*4;
+  $('ps').textContent=(mem?`frame ${s.table[view]} 裡的版本`:'磁碟上的版本')+(fe?`，連續空閒 ${fs} bytes`:'，全部是 0，還沒初始化');
+  if(sel>=n)sel=0;
+  $('slots').innerHTML=cell('','hdr','header',`${n} 個 slot，freeEnd ${fe}`,hex(b,0,4))+Array.from({length:n},(_,i)=>{const [o,l]=slotAt(b,i);return cell((o?'':'gone')+(i===sel?' sel':''),'s'+i,`slot ${i}`,o?`從 ${o}，長 ${l}`:'已刪除',hex(b,4+i*4,4),`data-s="${i}"`)}).join('');
+  const w=$('bar').clientWidth,fePx=fe/PS*w,dirPx=Math.min(fePx,Math.max(3,dirEnd/PS*w)),frPx=Math.max(0,fePx-dirPx);
+  $('bar').innerHTML=`<span class="dir" title="header 4 + ${n} slot × 4 = ${dirEnd} bytes" style="left:0;width:${dirPx}px"></span>`+(fs>0?`<span class="fr" data-k="free0" style="left:${dirPx}px;width:${frPx}px">${frPx>70?`空閒<br>${fs}`:''}</span>`:'')+
+   L.map(x=>{const px=x.l/PS*w;if(x.i===undefined)return `<span class="dead" style="left:${pc(x.o)};width:${pc(x.l)}">${px>44?`<span>洞 ${x.l}</span>`:''}</span>`;
+    const t=label(b.slice(x.o,x.o+x.l));return `<button type="button" class="r${x.i===sel?' sel':''}" data-k="r${x.i}" data-m="r${view}-${x.i}" data-s="${x.i}" aria-label="slot ${x.i}，${esc(t)}，${x.l} bytes" style="left:${pc(x.o)};width:${pc(x.l)}">${px>105?esc(t.length>13?t.slice(0,12)+'…':t)+`<br>${x.l} bytes`:px>22?'s'+x.i:''}</button>`}).join('');
+    $('axis').innerHTML=`<span style="left:0">目錄 0..${dirEnd}</span>${fePx>140&&fePx<w-85?`<span style="left:${pc(fe)};transform:translateX(-50%)">freeEnd ${fe}</span>`:''}<span style="right:0">4096</span>`;
+  const sv=$('wires').getBoundingClientRect(),bl=$('bar').getBoundingClientRect().left;
+  $('wires').innerHTML=L.filter(x=>x.i!==undefined).map(x=>{const r=document.querySelector(`[data-k="s${x.i}"]`).getBoundingClientRect(),x1=r.left+r.width/2-sv.left,y1=Math.min(0,r.bottom-sv.top),x2=bl-sv.left+(x.o+x.l/2)/PS*w,on=x.i===sel;
+    return `<path d="M${x1} ${y1}C${x1} 24 ${x2} 20 ${x2} 46" fill="none" stroke="var(${on?'--ink':'--line'})" stroke-width="${on?2.5:1.5}"/>`}).join('');
+  locate(s);
+}
+function locate(s){
+  const b=bytes(s,view),ok=view&&!isFree(s,view)&&sel<numSlots(b),[o,l]=ok?slotAt(b,sel):[0,0],a=4+sel*4;
+  $('lt2').textContent=ok?`怎麼用地址 (${view},${sel}) 找到資料`:'怎麼用地址找到資料';
+  const card=(h,n,p)=>`<div><h3>${h}</h3><div class="num">${n}</div><p>${p}</p></div>`;
+  $('sum').innerHTML=!ok?'<p>這一頁沒有 slot。點另一頁看看。</p>':
+   card('頁從檔案哪裡開始',view*PS,`${view} × 4096`)+card('slot 在頁內哪裡',a,`header 4 bytes，加上 ${sel} × 4`)+
+   (o?card('slot 裡寫了什麼',`${o}, ${l}`,'offset 和 length，各 2 bytes，低位在前')+card('紀錄在檔案哪裡',view*PS+o,`${view*PS} + ${o}，讀 ${l} bytes${view in s.table&&s.frames[s.table[view]].dirty?'。這頁是 dirty，磁碟上可能還沒有這筆':''}`):card('slot 裡寫了什麼','0','offset 是 0，代表已刪除，找到這裡就停'));
+}
+function fields(s){
+  const d=OP.find(o=>o[0]===op),ps=[];for(let i=1;i<pages(s);i++)if(!isFree(s,i))ps.push(i);
+  const keep=(e,h)=>{const v=e.value;if(e.dataset.h!==h){e.innerHTML=h;e.dataset.h=h;if([...e.options].some(o=>o.value===v))e.value=v}};
+  keep($('f-page'),ps.map(i=>`<option value="${i}">第 ${i} 頁${i in s.table?'（在記憶體）':''}</option>`).join(''));
+  const b=bytes(s,+$('f-page').value||1);
+  keep($('f-slot'),Array.from({length:Math.min(numSlots(b),1023)},(_,i)=>{const [o,l]=slotAt(b,i);return `<option value="${i}">${i}：${o?esc(label(b.slice(o,o+l))):'已刪除'}</option>`}).join('')||'<option value="0">0：沒有資料</option>');
+  $('lp').hidden=!d[2];$('ls').hidden=!d[3];$('lt').hidden=$('ll').hidden=!d[4];
+  for(const i of['lp','ls','lt','ll'])$(i).style.display=$(i).hidden?'none':'';
+  $('lenlab').textContent=`長度 ${$('f-len').value}B`;$('ophelp').hidden=true;
+  document.querySelectorAll('#ops button').forEach(e=>e.setAttribute('aria-pressed',scen<0&&e.dataset.o===op));
+  document.querySelectorAll('#scen button').forEach((e,i)=>e.setAttribute('aria-pressed',i===scen));
+}
+function go(i,fly=true){
+  at=Math.max(0,Math.min(i,list.length-1));const x=list[at];view=x.view;
+  const m=x.on.map(k=>/^[sr](\d+)$/.exec(k)).find(Boolean);if(m)sel=+m[1];
+  draw();
+  if(follow&&innerWidth<900){const e=document.querySelector('.on');if(e){const r=e.getBoundingClientRect(),h=innerHeight-document.querySelector('.player').offsetHeight;if(r.top<0||r.bottom>h)scrollBy({top:r.top-h/3,behavior:calm.matches?'auto':'smooth'})}}
+  if(fly&&x.fly&&!calm.matches)ghost(...x.fly);
+}
+function ghost(a,b,t){
+  document.querySelectorAll('.ghost').forEach(e=>e.remove());
+  const q=k=>(k==='go'?$('go'):document.querySelector(`[data-k="${k}"]`))?.getBoundingClientRect(),A=q(a),B=q(b);if(!A||!B)return;
+  const g=document.createElement('div');g.className='ghost';g.textContent=t;document.body.append(g);
+  const w=g.offsetWidth,h=g.offsetHeight,p=r=>`translate(${Math.max(4,Math.min(innerWidth-w-4,r.left+r.width/2-w/2))}px,${r.top+r.height/2-h/2}px)`;
+  g.style.left=g.style.top=0;
+  g.animate([{transform:p(A),opacity:0},{transform:p(A),opacity:1,offset:.15},{transform:p(B),opacity:1,offset:.85},{transform:p(B),opacity:0}],{duration:Math.min(1000,+$('speed').value*.7),easing:'ease-in-out'}).onfinish=()=>g.remove();
+}
+const stop=()=>{clearInterval(timer);timer=0};
+const tick=()=>{if(at>=list.length-1){stop();draw()}else{go(at+1);if(at>=list.length-1){stop();$('play').textContent='重播'}}};
+const play=()=>{stop();timer=setInterval(tick,+$('speed').value);$('play').textContent='暫停'};
+function run(f,start=true){
+  stop();S=clone(S);steps=[];stack=[];f();list=steps;steps=null;
+  if(start)timer=setInterval(tick,+$('speed').value);
+  if(follow)scrollTo({top:document.querySelector('main').offsetTop-4,behavior:calm.matches?'auto':'smooth'});
+  go(0);
+}
+const scenario=(i,start)=>{init();scen=i;run(SC[i][2],start)};
+$('scen').innerHTML=SC.map((s,i)=>`<button type="button" data-i="${i}">${s[0]}</button>`).join('');
+$('ops').innerHTML=OP.map(o=>`<button type="button" data-o="${o[0]}">${o[1]}</button>`).join('');
+$('scen').onclick=e=>{const b=e.target.closest('button');if(b){follow=true;scenario(+b.dataset.i,true)}};
+$('ops').onclick=e=>{const b=e.target.closest('button');if(b){op=b.dataset.o;scen=-1;fields(cur())}};
+$('go').onclick=()=>{
+  scen=-1;follow=true;S=list.at(-1)?.s||S;
+  if(op==='addPage'&&pages(S)>=13&&!u32(S.disk[0],20)){$('ophelp').textContent='已達 12 頁上限，請先重設。';$('ophelp').hidden=false;return}
+  const p=+$('f-page').value,s=+$('f-slot').value,r=mk($('f-text').value,+$('f-len').value);run(()=>OPS[op](p,s,r))};
+$('reset').onclick=()=>{init();stop();scen=-1;list=[{s:clone(S),stack:[],line:'',say:'資料重設好了。選一個操作，按「執行」。',on:[],view:1}];go(0)};
+$('f-page').onchange=$('f-len').oninput=()=>{if(scen>=0)scen=-1;fields(cur())};
+$('prev').onclick=()=>{stop();go(at-1,false)};$('next').onclick=()=>{stop();go(at+1)};
+$('play').onclick=()=>{follow=true;if(timer){stop();draw()}else{if(at>=list.length-1)go(0);play()}};
+$('prog').oninput=e=>{stop();go(+e.target.value,false)};
+$('speed').onchange=()=>{if(timer)play()};
+for(const i of['disk','frames'])$(i).onclick=e=>{const b=e.target.closest('[data-v]');if(b){stop();view=+b.dataset.v;sel=0;draw()}};
+for(const i of['slots','bar'])$(i).onclick=e=>{const b=e.target.closest('[data-s]');if(b){stop();sel=+b.dataset.s;draw()}};
+let lastW=0;const ro=new ResizeObserver(()=>{const w=$('bar').clientWidth;if(w!==lastW){lastW=w;if(list.length){drawPoolWires(cur());drawPage(cur())}}});ro.observe($('bar'));
+const hot=self.claude?.hot,start=d=>{
+  if(d?.t!==undefined){$('f-text').value=d.t;$('f-len').value=d.l;op=d.op}
+  scenario(d?.sc>=0?d.sc:0,!d?.sc&&!calm.matches);
+};
+hot?.snapshot?.(()=>({t:$('f-text').value,l:$('f-len').value,op,sc:scen}));
+hot?.ready?hot.ready(start):start(hot?.data);
+}
+</script>
+</body>
+</html>
