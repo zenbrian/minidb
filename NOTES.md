@@ -72,3 +72,15 @@
 - **實測數據**：
   - `TestRandomSlotted`（10,000 步、0.08s）：插入 **4,504 次**、刪除 **4,465 次**、頁滿跳過 **1,031 次**、Compact **2,230 次**，每步內容與每 100 步的精確空閒空間全部吻合。
 - **還不懂／待探索**：記憶體裡如何快取多個 4KB 頁、滿了怎麼淘汰與 pin 機制（Day 10 Buffer Pool）。
+
+## Day 10（Buffer Pool——記憶體頁快取與 LRU 淘汰）
+- **做了什麼**：實作 `buffer/pool.go` 的 `lru`（雙向鏈結串列 `container/list` + `map[int]*list.Element` 實現 O(1) 的 `add`、`remove`、`victim`）與 `Pool`（`FetchPage`、`NewPage`、`UnpinPage`、`FlushPage`、`FlushAll`、`takeFrame`、`writeBack`），並補齊 `TestEvictOrder`、`TestForgetUnpin` 與 2 萬步隨機測試 `TestRandomPool`。
+- **學到什麼**：
+  - **LRU（Least Recently Used）** 類似 Queue（隊尾進、隊頭踢），但結合 `map` + 雙向鏈結串列後，能 O(1) 從隊伍中間抽走重新被命中的 frame（`remove`）；等 `UnpinPage` 讓 `pins` 降回 0 時再 `add` 回隊尾。
+  - **LRU 的弱點**：循序掃描污染（Sequential Flooding，例如 99 格快取重複掃 100 頁會讓命中率掉到 0% 並洗掉熱門頁）與高併發鎖競爭（PG 用 Clock-sweep + ring buffer 改良）。
+  - **pin 機制與 dirty 標記**：`FetchPage`/`NewPage` 會自動 pin 住頁防止被踢，用完必配對 `UnpinPage(id, dirty)`；`dirty` 由呼叫端回報且具黏性（傳 `false` 不能清掉 `true`），直到 `writeBack` 寫回磁碟成功才清掉。
+  - **`FlushPage` vs `FlushAll`**：前者只寫回單一髒頁（不 `fsync`），後者把所有髒頁寫回並在最後做一次 `Sync()`（用於關機與 Checkpoint）。
+  - 錯誤路徑原則：寫回失敗時把 frame 放回 LRU 不丟修改；讀檔或 `Allocate` 失敗時把 frame 還回 `free` 不漏格子。
+- **實測數據**：
+  - `TestRandomPool`（10 格 frame 隨機讀寫交換 100 頁共 20,000 步、0.13s）：**命中 2,533、未命中 22,514（命中率 10.1%）、換出 22,504、寫回 14,122**，`FlushAll` 後磁碟上 100 頁完全吻合標準答案。
+- **還不懂／待探索**：把 B+ Tree 節點放進這些 4KB 頁並透過 Buffer Pool 讀寫（Day 11 起）。

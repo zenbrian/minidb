@@ -13,7 +13,6 @@ import (
 var (
 	ErrNoFreeFrame = errors.New("buffer: 所有 frame 都被 pin 住了")
 	ErrNotPinned   = errors.New("buffer: 這一頁沒有被 pin 住")
-	errTODO        = errors.New("buffer: TODO") // 全部做完後把這行刪掉
 )
 
 // Store 是 buffer pool 底下的那一層：能讀寫頁的東西。*page.Pager 就符合。
@@ -75,18 +74,30 @@ func newLRU() *lru {
 
 // add 把 frame 排到隊伍最後面（剛用完）。
 func (l *lru) add(frame int) {
-	// TODO(步驟 1)：PushBack，並把回傳的 *list.Element 記進 pos（提示 1）
+	if e, ok := l.pos[frame]; ok {
+		l.order.MoveToBack(e)
+		return
+	}
+	l.pos[frame] = l.order.PushBack(frame)
 }
 
 // remove 把 frame 從隊伍裡拿掉（又有人要用它了）。不在隊伍裡就什麼都不做。
 func (l *lru) remove(frame int) {
-	// TODO(步驟 1)：從 pos 找到位置，order 和 pos 兩邊都要刪
+	if e, ok := l.pos[frame]; ok {
+		l.order.Remove(e)
+		delete(l.pos, frame)
+	}
 }
 
 // victim 選出最久沒用的 frame，並把它從隊伍裡拿掉。隊伍是空的回傳 false。
 func (l *lru) victim() (int, bool) {
-	// TODO(步驟 1)：看 order.Front()，是 nil 就回傳 0, false
-	return 0, false
+	front := l.order.Front()
+	if front == nil {
+		return 0, false
+	}
+	frame := front.Value.(int)
+	l.remove(frame)
+	return frame, true
 }
 
 // ---- Buffer Pool ----
@@ -124,47 +135,91 @@ func NewPool(store Store, n int) *Pool {
 // writeBack 如果 f 是 dirty，就把它寫回 store 並清掉 dirty。寫失敗時 dirty 要維持 true。
 // 小寫開頭的方法都假設呼叫者已經拿著 p.mu。
 func (p *Pool) writeBack(f *Frame) error {
-	// TODO(步驟 3)：
-	//   1. 不是 dirty → 直接回傳 nil
-	//   2. store.WritePage；失敗就回傳錯誤（dirty 不要動）
-	//   3. dirty = false，stats.Writes++
-	return errTODO
+	if !f.dirty {
+		return nil // 沒改過，直接跳過
+	}
+	if err := p.store.WritePage(f.id, f.data); err != nil {
+		return err // 寫失敗，dirty 保持 true 不能清！
+	}
+	f.dirty = false
+	p.stats.Writes++
+	return nil
 }
 
 // takeFrame 找一個可以放新頁的 frame，回傳它的編號。
 // 先用空的；沒有空的就換出一頁；全部都被 pin 住回傳 ErrNoFreeFrame。
 // 回傳成功時，這個 frame 已經不在 free、table、lru 任何一個裡面。
 func (p *Pool) takeFrame() (int, error) {
-	// TODO(步驟 2)：free 不是空的 → 拿走最後一個
-
-	// TODO(步驟 3)：換出（提示 3）
-	//   1. lru.victim()；沒有 → ErrNoFreeFrame
-	//   2. writeBack 那一格；失敗 → 用 lru.add 放回去，回傳錯誤（不能弄丟這一頁）
-	//   3. 從 table 刪掉舊的頁號，stats.Evictions++
-	return 0, errTODO
+	if n := len(p.free); n > 0 {
+		i := p.free[n-1]      // 拿出最後一個空格的編號
+		p.free = p.free[:n-1] // 把 p.free 縮短一格（pop 掉）
+		return i, nil
+	}
+	i, ok := p.lru.victim()
+	if !ok {
+		return 0, ErrNoFreeFrame // 全部都被 pin 住了，一格都踢不掉
+	}
+	f := p.frames[i]
+	if err := p.writeBack(f); err != nil {
+		p.lru.add(i) // 寫回失敗！把這格放回 lru，不能把使用者的修改弄丟
+		return 0, err
+	}
+	delete(p.table, f.id)
+	p.stats.Evictions++
+	return i, nil
 }
 
 // FetchPage 拿到第 id 頁，並把它 pin 住。用完一定要呼叫 UnpinPage。
 func (p *Pool) FetchPage(id page.PageID) (*Frame, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	// TODO(步驟 2)：（提示 2）
-	//   命中（id 在 table 裡）：stats.Hits++、從 lru 拿掉、pins++、回傳
-	//   沒命中：stats.Misses++
-	//     1. takeFrame
-	//     2. store.ReadPage 讀進那一格的 data；失敗 → 把 frame 還給 free，回傳錯誤
-	//     3. 設定 id、pins = 1、dirty = false，登記到 table
-	return nil, errTODO
+
+	// 1. 命中：已經在記憶體（p.table）裡
+	if i, ok := p.table[id]; ok {
+		p.stats.Hits++
+		p.lru.remove(i) // 有人要用它了，不准被踢
+		p.frames[i].pins++
+		return p.frames[i], nil
+	}
+
+	// 2. 沒命中：騰一格空間 → 從硬碟讀進來 → 登記到 table
+	p.stats.Misses++
+	i, err := p.takeFrame()
+	if err != nil {
+		return nil, err
+	}
+	f := p.frames[i]
+	if err := p.store.ReadPage(id, f.data); err != nil {
+		p.free = append(p.free, i) // 讀檔失敗，把這格還回 free！
+		return nil, err
+	}
+	f.id = id
+	f.pins = 1
+	f.dirty = false
+	p.table[id] = i
+	return f, nil
 }
 
 // NewPage 配置一個新頁，pin 住並回傳。內容全部是 0。用完一定要呼叫 UnpinPage。
 func (p *Pool) NewPage() (*Frame, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	// TODO(步驟 4)：跟 FetchPage 沒命中很像，差別是（提示 4）
-	//   - 先 takeFrame，「再」store.Allocate（順序反了會漏掉一頁磁碟空間）
-	//   - 不用讀磁碟，但要把 data 清成 0（裡面還是上一頁的內容）
-	return nil, errTODO
+	i, err := p.takeFrame()
+	if err != nil {
+		return nil, err
+	}
+	id, err := p.store.Allocate()
+	if err != nil {
+		p.free = append(p.free, i) // Allocate 失敗要把格子還回 free
+		return nil, err
+	}
+	f := p.frames[i]
+	clear(f.data)
+	f.id = id
+	f.pins = 1
+	f.dirty = false
+	p.table[id] = i
+	return f, nil
 }
 
 // UnpinPage 表示「我用完第 id 頁了」。有改過內容就傳 dirty = true。
@@ -172,11 +227,19 @@ func (p *Pool) NewPage() (*Frame, error) {
 func (p *Pool) UnpinPage(id page.PageID, dirty bool) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	// TODO(步驟 2)：
-	//   1. 不在 table 裡，或 pins == 0 → fmt.Errorf("%w: %d", ErrNotPinned, id)
-	//   2. 傳進來的 dirty 是 true 才把 f.dirty 設成 true（傳 false 不能把它清掉，見 1.4 節）
-	//   3. pins--；變成 0 就 lru.add
-	return errTODO
+	i, ok := p.table[id]
+	if !ok || p.frames[i].pins == 0 {
+		return fmt.Errorf("%w: %d", ErrNotPinned, id)
+	}
+	f := p.frames[i]
+	if dirty {
+		f.dirty = true // 注意：dirty 是 false 時不能蓋成 false！
+	}
+	f.pins--
+	if f.pins == 0 {
+		p.lru.add(i) // 沒人用了，排到 LRU 隊尾！
+	}
+	return nil
 }
 
 // FlushPage 如果第 id 頁在記憶體而且是 dirty，就寫回 store（不 fsync）。頁還是留在記憶體裡。
@@ -184,17 +247,23 @@ func (p *Pool) UnpinPage(id page.PageID, dirty bool) error {
 func (p *Pool) FlushPage(id page.PageID) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	// TODO(步驟 4)：查 table，有就 writeBack
-	return errTODO
+	i, ok := p.table[id]
+	if !ok {
+		return nil // 不在記憶體，磁碟上已經是最新
+	}
+	return p.writeBack(p.frames[i])
 }
 
 // FlushAll 把所有 dirty 的頁寫回 store，最後呼叫一次 store.Sync。
 func (p *Pool) FlushAll() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	// TODO(步驟 4)：對 table 裡的每一格 writeBack，最後 store.Sync()
-	// 注意：不能在這裡呼叫 p.FlushPage，會卡死（提示 5）
-	return errTODO
+	for _, i := range p.table {
+		if err := p.writeBack(p.frames[i]); err != nil {
+			return err
+		}
+	}
+	return p.store.Sync()
 }
 
 // ---- 觀察用的方法（已寫好） ----

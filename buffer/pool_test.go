@@ -3,6 +3,7 @@ package buffer
 import (
 	"encoding/binary"
 	"errors"
+	"math/rand"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -368,37 +369,102 @@ func TestConcurrentPool(t *testing.T) {
 
 // ---- 你的測試 ----
 
-// TODO(步驟 3)：3 個 frame 時，換出的順序要對，dirty 的頁換出時有寫回。
-//  1. newTestPool(t, 3, 5)
-//  2. writeVal 第 1 頁 = 100，readVal 第 2、3 頁，再 readVal 第 1 頁（第 1 頁變成剛用過）
-//  3. readVal 第 4 頁：最久沒用的是第 2 頁。CachedPages 要是 1、3、4，而且 s.writes 是空的（第 2 頁沒改過）
-//  4. readVal 第 5 頁：換出誰？檢查 CachedPages 和 s.writes
-//  5. readVal 第 2 頁：這次輪到第 1 頁。s.writes 要剛好是 [1]，diskVal(1) 是 100
-//  6. readVal 第 1 頁：讀回來還是 100
 func TestEvictOrder(t *testing.T) {
-	t.Skip("TODO(步驟 3)")
+	p, s := newTestPool(t, 3, 5)
+
+	writeVal(t, p, 1, 100) // lru: [1(dirty)]
+	readVal(t, p, 2)       // lru: [1, 2]
+	readVal(t, p, 3)       // lru: [1, 2, 3]
+	readVal(t, p, 1)       // lru: [2, 3, 1]（第 1 頁變成剛用過）
+
+	// 讀第 4 頁 → 換出最久沒用的第 2 頁（clean，不寫回）
+	readVal(t, p, 4) // lru: [3, 1, 4]
+	wantPages(t, "CachedPages", p.CachedPages(), 1, 3, 4)
+	wantPages(t, "s.writes", s.writes)
+
+	// 讀第 5 頁 → 換出第 3 頁（clean，不寫回）
+	readVal(t, p, 5) // lru: [1, 4, 5]
+	wantPages(t, "CachedPages", p.CachedPages(), 1, 4, 5)
+	wantPages(t, "s.writes", s.writes)
+
+	// 讀第 2 頁 → 換出第 1 頁（dirty！必須寫回磁碟）
+	readVal(t, p, 2) // lru: [4, 5, 2]
+	wantPages(t, "CachedPages", p.CachedPages(), 2, 4, 5)
+	wantPages(t, "s.writes", s.writes, 1)
+	if v := diskVal(t, s, 1); v != 100 {
+		t.Fatalf("磁碟上第 1 頁 = %d，預期 100", v)
+	}
+
+	// 再讀第 1 頁回來，值還是 100
+	if v := readVal(t, p, 1); v != 100 {
+		t.Fatalf("讀回第 1 頁 = %d，預期 100", v)
+	}
 }
 
-// TODO(步驟 5)：示範「忘記 unpin」會怎樣，以及怎麼抓到它。
-//  1. newTestPool(t, 3, 4)，對第 1、2、3 頁各 mustFetch 一次，故意不 unpin
-//  2. PinnedPages 要是 1、2、3（這就是抓漏的方法）
-//  3. FetchPage(4) 要是 ErrNoFreeFrame：漏掉的 pin 會讓 pool 慢慢用光
-//  4. 補上第 2 頁的 unpin，readVal 第 4 頁就成功了；CachedPages 是 1、3、4
-//  5. 先「不要」補第 1、3 頁的 unpin，跑一次看 newTestPool 的自動檢查怎麼報錯，再補上讓測試通過
 func TestForgetUnpin(t *testing.T) {
-	t.Skip("TODO(步驟 5)")
+	p, _ := newTestPool(t, 3, 4)
+	mustFetch(t, p, 1)
+	mustFetch(t, p, 2)
+	mustFetch(t, p, 3)
+	wantPages(t, "PinnedPages", p.PinnedPages(), 1, 2, 3)
+
+	if _, err := p.FetchPage(4); !errors.Is(err, ErrNoFreeFrame) {
+		t.Fatalf("FetchPage(4) err = %v，預期 ErrNoFreeFrame", err)
+	}
+
+	// 補上第 2 頁的 unpin，就能換出第 2 頁來讀第 4 頁
+	mustUnpin(t, p, 2, false)
+	if v := readVal(t, p, 4); v != 4 {
+		t.Fatalf("第 4 頁 = %d，預期 4", v)
+	}
+	wantPages(t, "CachedPages", p.CachedPages(), 1, 3, 4)
+
+	// 補齊第 1、3 頁的 unpin，讓 Cleanup 的自動抓漏檢查通過
+	mustUnpin(t, p, 1, false)
+	mustUnpin(t, p, 3, false)
 }
 
-// TODO(步驟 6)：今天的完成標準——100 頁、只有 10 個 frame，隨機讀寫 2 萬次，結果跟 model 一樣（提示 6）。
-// 需要 import "math/rand"。
-//   - rng := rand.New(rand.NewSource(1))；model 是 []uint64，model[i] = i（第 0 格不用）
-//   - 每一步隨機挑一頁 a（1～100），然後從下面三種挑一種做
-//   - 50% 讀：readVal 要等於 model[a]
-//   - 25% 寫：writeVal 一個新的數字，model 也改
-//   - 25% 交換：再挑一頁 b，「同時」pin 住 a 和 b，把兩頁的數字對調，兩頁都 unpin(dirty)。
-//     a == b 也可以，那一頁會被 pin 兩次
-//   - 做完 FlushAll，用 diskVal 檢查 100 頁都跟 model 一樣
-//   - t.Log(p.Stats()) 印出命中率
 func TestRandomPool(t *testing.T) {
-	t.Skip("TODO(步驟 6)")
+	const frames, pages, steps = 10, 100, 20_000
+	p, s := newTestPool(t, frames, pages)
+	rng := rand.New(rand.NewSource(1))
+
+	model := make([]uint64, pages+1)
+	for i := 1; i <= pages; i++ {
+		model[i] = uint64(i)
+	}
+
+	for step := 0; step < steps; step++ {
+		a := page.PageID(1 + rng.Intn(pages))
+		switch r := rng.Intn(100); {
+		case r < 50: // 50% 讀
+			if got := readVal(t, p, a); got != model[a] {
+				t.Fatalf("step %d: readVal(%d) = %d，預期 %d", step, a, got, model[a])
+			}
+		case r < 75: // 25% 寫
+			v := rng.Uint64()
+			writeVal(t, p, a, v)
+			model[a] = v
+		default: // 25% 同時 pin 兩頁並交換內容（a == b 也合法，同一頁 pin 兩次）
+			b := page.PageID(1 + rng.Intn(pages))
+			fa := mustFetch(t, p, a)
+			fb := mustFetch(t, p, b)
+			va, vb := val(fa.Data()), val(fb.Data())
+			setVal(fa.Data(), vb)
+			setVal(fb.Data(), va)
+			mustUnpin(t, p, a, true)
+			mustUnpin(t, p, b, true)
+			model[a], model[b] = model[b], model[a]
+		}
+	}
+
+	if err := p.FlushAll(); err != nil {
+		t.Fatalf("FlushAll: %v", err)
+	}
+	for id := page.PageID(1); id <= pages; id++ {
+		if got := diskVal(t, s, id); got != model[id] {
+			t.Fatalf("FlushAll 後磁碟第 %d 頁 = %d，預期 %d", id, got, model[id])
+		}
+	}
+	t.Log(p.Stats())
 }
