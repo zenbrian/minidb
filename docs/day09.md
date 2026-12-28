@@ -74,7 +74,7 @@
 
 ### 1.4 刪除：只做標記，之後再整理
 
-刪除第 2 筆時，不能把後面的紀錄往前移。那樣的話別的紀錄 offset 都要改，而且很慢。只要把 slot 2 的 offset 改成 0，表示「這格是空的」：
+刪除 slot 1 時，不用急著搬動其他紀錄把洞補起來，那樣每刪一筆就要搬很多 bytes，很慢。只要把 slot 1 的 offset 改成 0，表示「這格是空的」：
 
 ```
 刪除 slot 1 之前：
@@ -329,10 +329,11 @@ slots := make([]int, 0, len(model))
 for s := range model {
 	slots = append(slots, s)
 }
+slices.Sort(slots) // 需要 import "slices"
 s := slots[rng.Intn(len(slots))]
 ```
 
-> 小心：Go 的 map 每次走訪的順序是隨機的，就算 seed 一樣，`slots` 的順序也不一樣，所以這個測試其實**不能 100% 重現**。想要完全重現的話，收集完先 `slices.Sort(slots)` 再挑。這也是 Day 7 那種差分測試要注意的地方。
+> 為什麼要排序？Go 的 map 每次走訪的順序都不一樣，就算 seed 相同，`slots` 的順序也會變，挑到的就不是同一筆，測試失敗時就沒辦法重現。先排序，同一個 seed 才會每次都做一模一樣的事（Day 7 的 1.1 節）。
 
 ---
 

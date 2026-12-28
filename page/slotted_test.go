@@ -185,6 +185,8 @@ func TestSlottedThroughPager(t *testing.T) {
 //  2. 插入 "zz"：要拿到 slot 1、NumSlots 還是 3
 //  3. FreeSpace 只少 2（重用 slot 不用多付 4 bytes）
 //  4. Get(1) 是 "zz"
+//  5. 剛好塞滿：Delete(0)，再插入一筆長度 = FreeSpace() 的紀錄，要成功、拿到 slot 0，
+//     之後 FreeSpace 是 0（如果重用時還是多算 4 bytes，這裡會變成 ErrPageFull）
 func TestSlotReuse(t *testing.T) {
 	t.Skip("TODO(步驟 2)")
 }
@@ -203,7 +205,7 @@ func TestFillDeleteCompact(t *testing.T) {
 }
 
 // TODO(步驟 4)：今天的完成標準——隨機插入與刪除 1 萬次，跟 map 對答案（提示 6）。
-// 需要 import "fmt" 和 "math/rand"。
+// 需要 import "fmt"、"math/rand" 和 "slices"。
 //   - rng := rand.New(rand.NewSource(1))，model := map[int][]byte{}（slot → 內容）
 //   - 每一步：45% 刪除一筆活著的（model 不是空的時候；挑法見提示 6，要先排序才能重現），其他時候插入一筆
 //     長度隨機的紀錄（0～200 bytes 加上一個前綴，例如 fmt.Sprintf("%d:", step)）
