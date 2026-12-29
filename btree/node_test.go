@@ -3,6 +3,8 @@ package btree
 import (
 	"bytes"
 	"errors"
+	"fmt"
+	"math/rand"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -138,15 +140,17 @@ func TestRoundTrip(t *testing.T) {
 
 // 步驟 3：頁被重複使用時，解出來的節點不能跟著變（decode 要複製）。
 func TestDecodeCopies(t *testing.T) {
-	n := fruitLeaf()
-	buf := mustRoundTrip(t, n, page.PageSize)
-	got, err := decode(buf)
-	if err != nil {
-		t.Fatal(err)
-	}
-	clear(buf) // 假裝這個 frame 換成別的頁了
-	if !sameNode(got, n) {
-		t.Fatalf("頁被改掉之後，節點變成 %v", got)
+	// 葉節點和內部節點在 decode 裡走不同的分支，兩種都要測
+	for _, n := range []*node{fruitLeaf(), fruitInternal()} {
+		buf := mustRoundTrip(t, n, page.PageSize)
+		got, err := decode(buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		clear(buf) // 假裝這個 frame 換成別的頁了
+		if !sameNode(got, n) {
+			t.Fatalf("頁被改掉之後，節點變成 %v，預期 %v", got, n)
+		}
 	}
 }
 
@@ -256,32 +260,151 @@ func TestNodeThroughPool(t *testing.T) {
 
 // ---- 你的測試 ----
 
-// TODO(步驟 5)：內部節點該往哪個子節點走。
-// 用 fruitInternal()：(頁 3) "g" (頁 5) "p" (頁 8)，寫成像 TestSearch 那樣的表格測試。
-//   - 至少要有："a"、"g"（剛好等於分隔 key）、"h"、"p"、"z"
-//   - 檢查 n.children[n.childIndex(key)] 是第幾頁，這樣比檢查編號好懂
-//   - 再加一個只有一個子節點的內部節點：不管找什麼都走那一個
 func TestChildIndex(t *testing.T) {
-	t.Skip("TODO(步驟 5)")
+	// fruitInternal(): (頁 3) "g" (頁 5) "p" (頁 8)
+	n := fruitInternal()
+	cases := []struct {
+		key  string
+		want page.PageID
+	}{
+		{"", 3},
+		{"a", 3},
+		{"g", 5}, // 等於分隔 key → 往右走
+		{"h", 5},
+		{"p", 8}, // 等於分隔 key → 往右走
+		{"z", 8},
+	}
+	for _, c := range cases {
+		got := n.children[n.childIndex([]byte(c.key))]
+		if got != c.want {
+			t.Errorf("childIndex(%q) → 頁 %d，預期頁 %d", c.key, got, c.want)
+		}
+	}
+
+	// 只有一個子節點的內部節點：不管找什麼都走那一個
+	single := &node{leaf: false, children: []page.PageID{42}}
+	for _, k := range []string{"", "a", "z"} {
+		if got := single.children[single.childIndex([]byte(k))]; got != 42 {
+			t.Errorf("single childIndex(%q) → 頁 %d，預期 42", k, got)
+		}
+	}
 }
 
-// TODO(步驟 6)：算扇出（1.2 節）。
-//  1. 內部節點，key 都是 20 bytes（例如 fmt.Appendf(nil, "%020d", i)），一直加到 size() 超過 page.PageSize，
-//     數最多能放幾個 key。先自己用紙筆算，再寫進測試當預期值
-//  2. 葉節點，key 20 bytes、value 100 bytes，同樣數一次
-//  3. 用 t.Logf 印出：扇出（子節點數 = key 數 + 1）、兩層／三層／四層的樹最多能放幾筆
 func TestFanout(t *testing.T) {
-	t.Skip("TODO(步驟 6)")
+	// 1. 內部節點：每筆 2(offset) + 6(header) + 20(key) = 28 bytes → (4096-12)/28 = 145 個 key
+	internal := &node{leaf: false, children: []page.PageID{1}}
+	for i := 0; ; i++ {
+		k := fmt.Appendf(nil, "%020d", i)
+		internal.keys = append(internal.keys, k)
+		internal.children = append(internal.children, page.PageID(i+2))
+		if internal.size() > page.PageSize {
+			internal.keys = internal.keys[:len(internal.keys)-1]
+			internal.children = internal.children[:len(internal.children)-1]
+			break
+		}
+	}
+	if len(internal.keys) != 145 {
+		t.Fatalf("內部節點最多放 %d 個 key，預期 145", len(internal.keys))
+	}
+
+	// 2. 葉節點：每筆 2(offset) + 4(header) + 20(key) + 100(val) = 126 bytes → (4096-12)/126 = 32 筆
+	leaf := &node{leaf: true}
+	val100 := bytes.Repeat([]byte("v"), 100)
+	for i := 0; ; i++ {
+		k := fmt.Appendf(nil, "%020d", i)
+		leaf.keys = append(leaf.keys, k)
+		leaf.vals = append(leaf.vals, val100)
+		if leaf.size() > page.PageSize {
+			leaf.keys = leaf.keys[:len(leaf.keys)-1]
+			leaf.vals = leaf.vals[:len(leaf.vals)-1]
+			break
+		}
+	}
+	if len(leaf.keys) != 32 {
+		t.Fatalf("葉節點最多放 %d 筆，預期 32", len(leaf.keys))
+	}
+
+	fanout := len(internal.children) // 146
+	perLeaf := len(leaf.keys)        // 32
+	t.Logf("扇出 = %d（145 keys），每葉 %d 筆；2 層最多 %d 筆、3 層最多 %d 筆、4 層最多 %d 筆",
+		fanout, perLeaf,
+		fanout*perLeaf,
+		fanout*fanout*perLeaf,
+		fanout*fanout*fanout*perLeaf)
 }
 
-// TODO(步驟 7)：今天的完成標準——隨機產生 2,000 個節點，編碼、解碼、搜尋都要對（提示 4）。
-// 需要 import "fmt"（TestFanout 也會用到）和 "math/rand"。
-//   - rng := rand.New(rand.NewSource(1))，一半機率是葉節點、一半是內部節點
-//   - key：隨機 0～50 個，每個長度 0～20 bytes，要排序、去掉重複
-//   - 葉節點的 value 長度 0～40 bytes、next 隨機；內部節點的 children 隨機，數量是 key 數 + 1
-//   - mustRoundTrip
-//   - 對 20 個隨機的 key，加上節點裡的每一個 key：search 的結果要跟「從頭一個一個找」一樣。
-//     內部節點再檢查 childIndex 等於「有幾個分隔 key <= 要找的 key」
 func TestRandomNodes(t *testing.T) {
-	t.Skip("TODO(步驟 7)")
+	rng := rand.New(rand.NewSource(1))
+	randBytes := func(max int) []byte {
+		b := make([]byte, rng.Intn(max+1))
+		for i := range b {
+			b[i] = byte('a' + rng.Intn(4))
+		}
+		return b
+	}
+
+	for trial := 0; trial < 2_000; trial++ {
+		isLeaf := rng.Intn(2) == 0
+		kCount := rng.Intn(51)
+		keys := make([][]byte, kCount)
+		for i := range keys {
+			keys[i] = randBytes(20)
+		}
+		slices.SortFunc(keys, bytes.Compare)
+		keys = slices.CompactFunc(keys, bytes.Equal)
+
+		n := &node{leaf: isLeaf, keys: keys}
+		if isLeaf {
+			n.next = page.PageID(rng.Intn(1000))
+			n.vals = make([][]byte, len(keys))
+			for i := range n.vals {
+				n.vals[i] = randBytes(40)
+			}
+		} else {
+			n.children = make([]page.PageID, len(keys)+1)
+			for i := range n.children {
+				n.children[i] = page.PageID(1 + rng.Intn(1000))
+			}
+		}
+
+		buf := mustRoundTrip(t, n, page.PageSize)
+		got, err := decode(buf)
+		if err != nil {
+			t.Fatalf("trial %d: decode: %v", trial, err)
+		}
+
+		// 測試 20 個隨機 key 加上節點裡原本的每個 key
+		queries := make([][]byte, 0, 20+len(keys))
+		for i := 0; i < 20; i++ {
+			queries = append(queries, randBytes(20))
+		}
+		queries = append(queries, keys...)
+
+		for _, q := range queries {
+			// 標準答案：從頭線性找第一個 >= q
+			wantI := 0
+			for wantI < len(got.keys) && bytes.Compare(got.keys[wantI], q) < 0 {
+				wantI++
+			}
+			wantFound := wantI < len(got.keys) && bytes.Equal(got.keys[wantI], q)
+
+			gotI, gotFound := got.search(q)
+			if gotI != wantI || gotFound != wantFound {
+				t.Fatalf("trial %d: search(%q) = (%d, %v)，預期 (%d, %v)", trial, q, gotI, gotFound, wantI, wantFound)
+			}
+
+			if !got.leaf {
+				// 內部節點：childIndex 應等於「有幾個分隔 key <= q」
+				wantC := 0
+				for _, k := range got.keys {
+					if bytes.Compare(k, q) <= 0 {
+						wantC++
+					}
+				}
+				if gotC := got.childIndex(q); gotC != wantC {
+					t.Fatalf("trial %d: childIndex(%q) = %d，預期 %d", trial, q, gotC, wantC)
+				}
+			}
+		}
+	}
 }

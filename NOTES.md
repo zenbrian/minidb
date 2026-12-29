@@ -84,3 +84,16 @@
 - **實測數據**：
   - `TestRandomPool`（10 格 frame 隨機讀寫交換 100 頁共 20,000 步、0.13s）：**命中 2,533、未命中 22,514（命中率 10.1%）、換出 22,504、寫回 14,122**，`FlushAll` 後磁碟上 100 頁完全吻合標準答案。
 - **還不懂／待探索**：把 B+ Tree 節點放進這些 4KB 頁並透過 Buffer Pool 讀寫（Day 11 起）。
+
+## Day 11（B+ Tree 理論與節點格式）
+- **做了什麼**：實作 `btree/node.go` 單一節點的頁內格式與基本操作（`size`、`encode`、`decode`、二分搜尋 `search`、內部節點指路 `childIndex`），並完成 `TestChildIndex`、`TestFanout` 與 2,000 個隨機節點測試 `TestRandomNodes`。
+- **學到什麼**：
+  - 磁碟索引選 B+ Tree 而非二元樹，是因為磁碟一次讀一頁 4KB，把 4KB 塞滿路標 key（高扇出）能把樹壓到只有 3～4 層，大幅減少磁碟 I/O 次數（$O(\log_{\text{扇出}} N)$），且 CPU 節點內用二分搜尋（`lo`/`hi` 夾逼）總比較次數仍是 $O(\log_2 N)$。
+  - 內部節點只放路標 key 與子頁號（`len(children) == len(keys) + 1`，多出來的 `children[0]` 放 header 的 `first`）；葉節點放真正的 `(key, value)` 並用 `next` 串起右兄弟方便範圍查詢。
+  - 等於分隔 key 時規定往右走（`childIndex` 在 `found == true` 時回傳 `i + 1`），與葉節點直接用 `i` 取 `vals[i]` 不同。
+  - `encode` / `decode` 跟 `logkv` 不同之處：打包單位是「整頁 4KB 的有序節點（含 header + offset 目錄 + cells）」，且 `decode` 會 `bytes.Clone` 避免 unpin 後 frame 被換出而汙染資料。
+- **實測數據（4KB 頁、key 20B、value 100B）**：
+  - 內部節點最多放 **145 個 key** → **扇出 = 146**
+  - 葉節點每頁最多放 **32 筆**
+  - **2 層**最多 **4,672 筆**、**3 層**最多 **682,112 筆（約 68 萬筆）**、**4 層**最多 **99,588,352 筆（近 1 億筆！）**
+- **還不懂／待探索**：如何透過 Buffer Pool 把節點串成真正的樹、實作樹的 `Get` / `Put` 與滿頁分裂（Day 12～13）。

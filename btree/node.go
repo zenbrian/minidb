@@ -1,6 +1,7 @@
 package btree
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -38,7 +39,6 @@ const (
 var (
 	ErrBadNode  = errors.New("btree: 節點格式不對")
 	ErrNodeFull = errors.New("btree: 節點放不進一頁")
-	errTODO     = errors.New("btree: TODO") // 全部做完後把這行刪掉
 )
 
 // le 是 binary.LittleEndian 的簡寫：le.PutUint16(buf[2:], x)、le.Uint32(buf[4:]) …
@@ -71,11 +71,16 @@ func (n *node) checkShape() error {
 
 // size 回傳這個節點編碼後要幾個 bytes（header + offset 陣列 + 所有 cell）。
 func (n *node) size() int {
-	// TODO(步驟 1)：
-	//   total 從 nodeHeaderSize 開始，每個 key 加上 offsetSize 和它的 cell 大小
-	//   葉節點的 cell：  leafCellHeader + len(key) + len(value)
-	//   內部節點的 cell：internCellHeader + len(key)
-	return 0
+	total := nodeHeaderSize
+	for i, k := range n.keys {
+		total += offsetSize
+		if n.leaf {
+			total += leafCellHeader + len(k) + len(n.vals[i])
+		} else {
+			total += internCellHeader + len(k)
+		}
+	}
+	return total
 }
 
 // encode 把節點寫進 buf（一整頁）。放不下回傳 ErrNodeFull，而且 buf 一個 byte 都不改。
@@ -83,40 +88,125 @@ func (n *node) encode(buf []byte) error {
 	if err := n.checkShape(); err != nil {
 		return err
 	}
-	// TODO(步驟 2)：（提示 1）
-	//   1. size() > len(buf) → ErrNodeFull（要在改 buf 之前檢查）
-	//   2. clear(buf)，寫 header：type、nkeys，葉節點寫 next，內部節點寫 children[0]
-	//   3. pos 從 nodeHeaderSize + nkeys*offsetSize 開始，對每個 key：
-	//        把 pos 寫進 offset 陣列第 i 格
-	//        寫 cell，pos 往後移 cell 的大小
-	return errTODO
+	if n.size() > len(buf) {
+		return ErrNodeFull
+	}
+	clear(buf)
+
+	if n.leaf {
+		buf[0] = typeLeaf
+		le.PutUint32(buf[4:8], uint32(n.next))
+	} else {
+		buf[0] = typeInternal
+		le.PutUint32(buf[8:12], uint32(n.children[0]))
+	}
+	le.PutUint16(buf[2:4], uint16(len(n.keys)))
+
+	pos := nodeHeaderSize + len(n.keys)*offsetSize
+	for i, k := range n.keys {
+		le.PutUint16(buf[nodeHeaderSize+i*offsetSize:], uint16(pos))
+		le.PutUint16(buf[pos:], uint16(len(k)))
+		if n.leaf {
+			le.PutUint16(buf[pos+2:], uint16(len(n.vals[i])))
+			pos += leafCellHeader
+			pos += copy(buf[pos:], k)
+			pos += copy(buf[pos:], n.vals[i])
+		} else {
+			le.PutUint32(buf[pos+2:], uint32(n.children[i+1]))
+			pos += internCellHeader
+			pos += copy(buf[pos:], k)
+		}
+	}
+	return nil
 }
 
 // decode 從一頁解出節點。keys 和 vals 都是複本，之後 buf 被改掉也不受影響。
 // 內容不合理（type 不認識、offset 或長度超出頁面）回傳包著 ErrBadNode 的錯誤，不能 panic。
 func decode(buf []byte) (*node, error) {
-	// TODO(步驟 3)：（提示 2）
-	//   1. len(buf) < nodeHeaderSize → ErrBadNode
-	//   2. type 不是 1 也不是 2 → ErrBadNode（整頁都是 0 的頁，type 是 0，會在這裡被擋下）
-	//   3. 讀 nkeys；offset 陣列的尾端超出 buf → ErrBadNode
-	//   4. 內部節點先把 first 放進 children[0]；葉節點讀 next
-	//   5. 對每個 i：讀 offset，檢查 cell 的 header 沒超出 buf，再讀長度，
-	//      檢查 key（和 value）也沒超出 buf，最後用 bytes.Clone 複製出來（要 import "bytes"）
-	return nil, errTODO
+	if len(buf) < nodeHeaderSize {
+		return nil, fmt.Errorf("%w: 頁面太短 (%d)", ErrBadNode, len(buf))
+	}
+	var n *node
+	switch buf[0] {
+	case typeLeaf:
+		n = &node{leaf: true}
+	case typeInternal:
+		n = &node{leaf: false}
+	default:
+		return nil, fmt.Errorf("%w: 未知節點類型 %d", ErrBadNode, buf[0])
+	}
+
+	nkeys := int(le.Uint16(buf[2:4]))
+	dirEnd := nodeHeaderSize + nkeys*offsetSize
+	if dirEnd > len(buf) {
+		return nil, fmt.Errorf("%w: nkeys=%d 超出頁面大小", ErrBadNode, nkeys)
+	}
+
+	n.keys = make([][]byte, 0, nkeys)
+	if n.leaf {
+		n.next = page.PageID(le.Uint32(buf[4:8]))
+		n.vals = make([][]byte, 0, nkeys)
+	} else {
+		n.children = make([]page.PageID, 0, nkeys+1)
+		n.children = append(n.children, page.PageID(le.Uint32(buf[8:12])))
+	}
+
+	hdr := internCellHeader
+	if n.leaf {
+		hdr = leafCellHeader
+	}
+	for i := 0; i < nkeys; i++ {
+		off := int(le.Uint16(buf[nodeHeaderSize+i*offsetSize:]))
+		if off < dirEnd || off+hdr > len(buf) {
+			return nil, fmt.Errorf("%w: cell %d offset=%d 不合法", ErrBadNode, i, off)
+		}
+		klen := int(le.Uint16(buf[off:]))
+		if n.leaf {
+			vlen := int(le.Uint16(buf[off+2:]))
+			kStart := off + leafCellHeader
+			vStart := kStart + klen
+			if vStart+vlen > len(buf) {
+				return nil, fmt.Errorf("%w: 葉 cell %d 超出頁面", ErrBadNode, i)
+			}
+			n.keys = append(n.keys, bytes.Clone(buf[kStart:vStart]))
+			n.vals = append(n.vals, bytes.Clone(buf[vStart:vStart+vlen]))
+		} else {
+			child := page.PageID(le.Uint32(buf[off+2:]))
+			kStart := off + internCellHeader
+			if kStart+klen > len(buf) {
+				return nil, fmt.Errorf("%w: 內部 cell %d 超出頁面", ErrBadNode, i)
+			}
+			n.keys = append(n.keys, bytes.Clone(buf[kStart:kStart+klen]))
+			n.children = append(n.children, child)
+		}
+	}
+	return n, nil
 }
 
 // search 用二分搜尋找第一個 >= key 的位置 i。keys[i] 剛好等於 key 時 found 是 true。
 // 每個 key 都比 key 小（或節點是空的）時，i == len(keys)。
 func (n *node) search(key []byte) (i int, found bool) {
-	// TODO(步驟 4)：自己寫二分搜尋，用 bytes.Compare 比大小（提示 3）
-	return 0, false
+	lo, hi := 0, len(n.keys)
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		if bytes.Compare(n.keys[mid], key) < 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	found = lo < len(n.keys) && bytes.Equal(n.keys[lo], key)
+	return lo, found
 }
 
 // childIndex 回傳要找 key 的話，該往 children 的第幾個走。只能用在內部節點。
 // key 剛好等於分隔 key 時要往右邊走。
 func (n *node) childIndex(key []byte) int {
-	// TODO(步驟 5)：用 search 的結果，想一想 found 是 true 時要不要 +1（1.5 節的圖）
-	return 0
+	i, found := n.search(key)
+	if found {
+		return i + 1
+	}
+	return i
 }
 
 // String 把節點印成人看得懂的樣子（已寫好），除錯時用 t.Log(n) 看。
