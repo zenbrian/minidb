@@ -2,8 +2,7 @@
 <html lang="zh-Hant">
 <head>
 <meta charset="utf-8">
-<title>minidb 儲存層動畫</title>
-<meta name="claude:search" content="可操作的資料庫儲存層與 B+ Tree 節點動畫：磁碟檔案切成 4KB 頁、slotted page、只有 3 格的 Buffer Pool，以及一頁一個的 B+ Tree 節點（header、offset 陣列、cell）。可以從 key 一路找到紀錄、改 value、寫、刪、整理資料，逐步看 Go 程式執行到哪一行，以及二分搜尋、LRU 換出、dirty 寫回和當機。類似演算法視覺化工具，藍白配色。">
+<title>minidb B+ Tree 儲存引擎</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;600&family=Noto+Sans+TC:wght@400;500;700&family=Space+Grotesk:wght@600&display=swap" rel="stylesheet">
 <style>
@@ -12,15 +11,14 @@
 *{box-sizing:border-box;min-width:0}
 body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,"Noto Sans TC","PingFang TC","Microsoft JhengHei",system-ui,sans-serif;overflow-x:clip}
 h1,h2,.num{font-family:"Space Grotesk","Noto Sans TC","Microsoft JhengHei",sans-serif;font-weight:600;line-height:1.1;margin:0}
-h1{font-size:clamp(30px,4.4vw,46px)}h2{font-size:22px}h3{font-size:16px;font-weight:600;margin:0}
+h1{font-size:clamp(28px,4vw,42px)}h2{font-size:21px}h3{font-size:16px;font-weight:600;margin:0}
 p{margin:0;max-width:68ch}
 code,pre,.mono{font-family:"JetBrains Mono",Consolas,monospace;font-variant-ligatures:none}
-.band{padding:24px max(4vw,16px)}.wrap{max-width:1240px;margin:auto}
-.top{background:var(--cob);color:#fff;padding-block:20px 18px}
-.top p{margin-top:8px;max-width:none}
+.band{padding:22px max(4vw,16px)}.wrap{max-width:1240px;margin:auto}
+.top{background:var(--cob);color:#fff;padding-block:18px 16px}
 .zone{background:var(--zone)}
 button,select,input{font:inherit;color:inherit}
-button,select,input[type=text]{min-height:44px;border:1px solid var(--line);border-radius:6px;background:var(--card);padding:0 14px}
+button,select,input[type=text]{min-height:42px;border:1px solid var(--line);border-radius:6px;background:var(--card);padding:0 14px}
 select,input[type=text]{width:100%}
 button{cursor:pointer}button:hover{border-color:var(--cobink)}
 button:disabled{opacity:.45;cursor:default}
@@ -28,28 +26,20 @@ button:disabled{opacity:.45;cursor:default}
 .pri{background:var(--cob);color:#fff;border-color:var(--cob);font-weight:600}
 [aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
 .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
-.ctl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:10px 18px;align-items:center}.ctl h2{font-size:17px}.ctl>.fields,.ctl>p{grid-column:2}.ctlb{padding-block:16px}
+.ctl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:10px 18px;align-items:center}.ctl h2{font-size:16px}.ctl>.fields{grid-column:2}.ctlb{padding-block:14px}
 .fields{display:flex;flex-wrap:wrap;gap:12px;align-items:end}
-.fields label{display:grid;gap:4px;font-size:14px;color:var(--mut);flex:1 1 150px;max-width:300px}
-.fields label>:not(span){color:var(--ink);font-size:16px}
-input[type=range]{accent-color:var(--cob);height:44px;width:100%}
+.fields label{display:grid;gap:4px;font-size:13px;color:var(--mut);flex:1 1 140px;max-width:260px}
+.fields label>:not(span){color:var(--ink);font-size:15px}
+input[type=range]{accent-color:var(--cob);height:42px;width:100%}
 .main{display:grid;grid-template-columns:minmax(0,1.75fr) minmax(0,1fr);gap:24px;align-items:start}
 .stage{display:grid;gap:22px}
 .hd{display:flex;flex-wrap:wrap;gap:4px 14px;align-items:baseline;margin-bottom:8px}
 .hd span{font-size:14px;color:var(--mut)}
-.frames{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
-.tile{text-align:left;display:grid;gap:5px;align-content:start;padding:10px;border:1px solid var(--line);border-radius:6px;background:var(--card);font-size:14px;line-height:1.35;position:relative;min-height:0}
-.frame{min-height:132px}
-.tile b{font-size:16px}.tile small{font-size:13px;color:var(--mut)}
-.tile.view{border-color:var(--cobink);box-shadow:inset 0 0 0 1px var(--cobink)}
-.tile.dirty{background:var(--hotbg)}
-.empty{border-style:dashed}
-.on{outline:3px solid var(--ink);outline-offset:1px;z-index:2}
-.mini{display:block;height:12px;position:relative;background:var(--zone);border:1px solid var(--line);overflow:hidden}
-.mini i{position:absolute;top:0;bottom:0;background:var(--rec);border-left:1px solid var(--card)}
-.mini i.dead{background:repeating-linear-gradient(45deg,var(--mut) 0 2px,transparent 2px 5px)}
-.hotx{color:var(--hot);font-weight:600}
-.books{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px 16px;margin:0 0 10px;font-size:13px}
+.books{display:grid;grid-template-columns:230px 230px 1fr;gap:10px 16px;margin:0 0 10px;font-size:13px}
+.layer{margin:0;padding:10px 14px 14px;border:1.5px dashed var(--line);border-radius:8px;min-width:0}
+.layer legend{padding:0 8px;font-size:12px;font-weight:600;letter-spacing:.04em;color:var(--mut);font-family:"JetBrains Mono",Consolas,monospace}
+.layer.ram{border-color:var(--cobink)}
+.layer.ram legend{color:var(--cobink)}
 .books>div{display:grid;grid-template-rows:auto 54px;align-content:start;gap:5px}
 .books strong{display:block;font-weight:500;color:var(--mut)}
 .idxtbl{border-collapse:collapse;font-size:13px;font-variant-numeric:tabular-nums;background:var(--card);border:1px solid var(--line);border-radius:4px;overflow:hidden;width:max-content}
@@ -57,64 +47,78 @@ input[type=range]{accent-color:var(--cob);height:44px;width:100%}
 .idxtbl th{background:var(--cob);color:#fff;font-weight:600}
 .idxtbl .lbl{background:var(--zone);color:var(--mut);font-weight:500}
 .idxtbl td.on,.idxtbl th.on{outline:2px solid var(--ink);outline-offset:-2px}
-.disk{display:grid;grid-template-columns:repeat(auto-fit,minmax(49px,1fr));gap:6px}.disk .tile{padding:8px 5px}.disk .mono{font-size:12px}.disk .tile b{font-size:15px;white-space:nowrap}.mini.none{visibility:hidden}
+.frames{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.tile{text-align:left;display:grid;gap:5px;align-content:start;padding:10px;border:1px solid var(--line);border-radius:6px;background:var(--card);font-size:14px;line-height:1.35;position:relative;min-height:0}
+.frame{min-height:124px}
+.tile b{font-size:16px}.tile small{font-size:13px;color:var(--mut)}
+.tile.view{border-color:var(--cobink);box-shadow:inset 0 0 0 1px var(--cobink)}
+.tile.dirty{background:var(--hotbg)}
+.empty{border-style:dashed}
+.on{outline:3px solid var(--ink);outline-offset:1px;z-index:2}
+.mini{display:block;height:12px;position:relative;background:var(--zone);border:1px solid var(--line);overflow:hidden}
+.mini i{position:absolute;top:0;bottom:0;background:var(--rec);border-left:1px solid var(--card)}
+.mini u{position:absolute;left:0;top:0;bottom:0;border:1px solid var(--ink)}
+.mini.none{visibility:hidden}
+.hotx{color:var(--hot);font-weight:600}
+.disk{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:6px}
+.disk .tile{padding:8px 6px}.disk .mono{font-size:12px}.disk .tile b{font-size:15px;white-space:nowrap}
+.tree-wrap{position:relative;display:grid;gap:26px;padding:6px 0}
+.trow{display:flex;justify-content:space-around;gap:10px;position:relative;z-index:1}
+.tnode{display:grid;gap:3px;text-align:center;padding:7px 10px;border:1px solid var(--line);border-radius:6px;background:var(--card);font-size:13px;line-height:1.3;min-width:96px;min-height:0}
+.tnode b{font-size:13px;color:var(--mut);font-weight:600}
+.tnode .tkeys{display:flex;gap:4px;justify-content:center;flex-wrap:wrap;font-family:"JetBrains Mono",Consolas,monospace;font-size:13px;color:var(--ink)}
+.tnode .tk{padding:1px 6px;border-radius:3px;background:var(--zone);display:inline-flex;align-items:center;gap:4px}
+.tnode .tk.dim{opacity:.4}
+.tnode .tk em{font-style:normal;font-size:11px;font-weight:600;color:#fff;background:var(--cob);border-radius:3px;padding:0 4px;line-height:16px}
+.tnode.view{border-color:var(--cobink);box-shadow:inset 0 0 0 1px var(--cobink)}
+.tnode.dirty{background:var(--hotbg);border-color:var(--hot)}
+#tree-wires{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;overflow:visible}
 .slots{position:relative;z-index:1;display:flex;flex-wrap:wrap;gap:6px}
 .cell{display:grid;gap:1px;text-align:left;border:1px solid var(--line);border-radius:4px;background:var(--card);padding:6px 9px;font-size:13px;line-height:1.4;min-height:0}
 .cell b{font-size:14px}.cell.sel{border-color:var(--cobink);box-shadow:inset 0 0 0 1px var(--cobink)}
 .cell.gone{border-style:dashed;color:var(--mut)}
 .cell .mono{font-size:13px;color:var(--mut)}
-#wires,#pool-wires{display:block;width:100%;height:46px;overflow:visible}
+#wires{display:block;width:100%;height:46px;overflow:visible}
+#pool-wires{display:block;width:100%;height:28px;overflow:visible;position:relative;z-index:3;pointer-events:none}
 .bar{position:relative;height:72px;border:1px solid var(--ink);background:var(--card)}
 .bar>*{position:absolute;top:0;bottom:0;overflow:hidden;padding:0;display:grid;place-content:center;text-align:center;font-size:13px;line-height:1.3;white-space:nowrap}
 .bar .r{background:var(--rec);color:#fff;border:0;border-left:2px solid var(--card);border-radius:0;min-height:0}
 .bar .dir{background:var(--ink);color:var(--bg);font-size:12px}
-.bar .dead{color:var(--ink);background:repeating-linear-gradient(45deg,var(--line) 0 3px,transparent 3px 9px)}
-.bar .dead span{background:var(--card);padding:0 5px}
+.bar .off{background:var(--mut);color:#fff;border-left:1px solid var(--card);font-size:12px}
 .bar .fr{color:var(--mut)}
 .bar .sel{box-shadow:inset 0 0 0 3px var(--ink)}
-.bar .off{background:var(--mut);border-left:1px solid var(--card)}
-.mini u{position:absolute;left:0;top:0;bottom:0;border:1px solid var(--ink)}
 #scale{display:grid;gap:4px;font-size:13px;color:var(--mut);margin-top:4px}#scale[hidden]{display:none}
-#nodebox{margin-top:20px}#nodebox h2{font-size:18px}
-#logic{display:flex;flex-wrap:wrap;gap:4px 6px;align-items:end;width:fit-content;border-radius:4px}
-.nk{display:grid;gap:2px}.nk>span{font-size:13px;color:var(--mut);min-height:21px;display:flex;gap:4px;align-items:center}
-.nk em{font-style:normal;font-weight:600;color:#fff;background:var(--cob);border-radius:3px;padding:0 5px;line-height:19px}
-.nk .cell{align-content:start}.nk.dim .cell{opacity:.4}.kid{border-radius:18px;padding-inline:14px;background:var(--zone)}
-.grp{font-size:14px;color:var(--mut);flex:0 0 6.5em}
 .axis{position:relative;height:22px;font-size:13px;color:var(--mut)}
 .axis span{position:absolute;white-space:nowrap}
 .sum{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr));gap:14px 22px}
-.sum .num{font-size:30px;color:var(--cobink);margin:4px 0;overflow-wrap:anywhere}
-.sum p{font-size:15px}
+.sum .num{font-size:28px;color:var(--cobink);margin:4px 0;overflow-wrap:anywhere}
+.sum p{font-size:14px;color:var(--mut)}
 .side{position:sticky;top:12px;display:grid;gap:10px}
 pre{margin:0;padding:10px 0;overflow:auto;max-height:min(62vh,620px);border:1px solid var(--line);border-radius:6px;background:var(--card);font-size:13px;line-height:1.6;tab-size:2}
 pre div{padding:0 12px;width:max-content;min-width:100%}
 pre .cur{background:var(--cob);color:#fff}
-.map p{max-width:none}
-.stack{font-size:14px;color:var(--mut);overflow-wrap:anywhere}
-.stack b{color:var(--ink)}
+.stack{font-size:14px;color:var(--mut);overflow-wrap:anywhere}.stack b{color:var(--ink)}
 .player{position:sticky;bottom:0;z-index:9;background:var(--ink);color:var(--bg);padding:10px max(4vw,16px)}
 .player .wrap{display:grid;grid-template-columns:auto minmax(0,1fr);gap:8px 18px;align-items:center}
 .player button,.player select{background:transparent;border-color:currentColor;color:inherit;width:auto}
 .player option{color:#000;background:#fff}
 .player .pri{background:var(--cob);color:#fff;border-color:var(--cob);min-width:76px}
-#say{font-size:16px;line-height:1.45;min-height:2.9em;max-width:none}
-#say b{font-variant-numeric:tabular-nums}
+#say{font-size:16px;line-height:1.45;min-height:2.9em;max-width:none}#say b{font-variant-numeric:tabular-nums}
 #prog{grid-column:1/-1;width:100%;margin:0;height:20px;accent-color:#7d97ff}
 .out{padding:10px 12px;border:1px solid var(--line);border-radius:6px;background:var(--card);font-size:15px;overflow-wrap:anywhere}
-.out.bad{background:var(--hotbg)}
+.out.bad{background:var(--hotbg);border-color:var(--hot)}
 .ghost{position:fixed;z-index:20;pointer-events:none;background:var(--cob);color:#fff;border:2px solid #fff;border-radius:6px;padding:6px 10px;font-size:14px;font-weight:600;white-space:nowrap}
-.map{display:grid;gap:6px;margin-top:14px}
-.map div{display:grid;grid-template-columns:minmax(0,13em) minmax(0,1fr);gap:4px 18px;padding:12px 14px;background:var(--card);border:1px solid var(--line)}
+.map{display:grid;gap:6px;margin-top:12px}
+.map div{display:grid;grid-template-columns:minmax(0,15em) minmax(0,1fr);gap:4px 18px;padding:12px 14px;background:var(--card);border:1px solid var(--line)}
 .map div.todo{border-style:dashed;background:transparent;color:var(--mut)}
-@media(max-width:900px){.main{grid-template-columns:minmax(0,1fr)}.side{position:static}pre{max-height:320px}.player .wrap{grid-template-columns:minmax(0,1fr)}.player .row{order:2}#prog{order:1}}
-@media(max-width:700px){.ctl{grid-template-columns:minmax(0,1fr)}.ctl>.fields,.ctl>p{grid-column:1}}
-@media(max-width:560px){.books{grid-template-columns:1fr 1fr}.tile{padding:8px}.frame{min-height:150px}.map div{grid-template-columns:1fr}.player button,.player select{padding:0 10px}.band{padding-block:20px}}
+@media(max-width:900px){.main{grid-template-columns:minmax(0,1fr)}.side{position:static}pre{max-height:320px}.player .wrap{grid-template-columns:minmax(0,1fr)}.player .row{order:2}#prog{order:1}.disk{grid-template-columns:repeat(4,minmax(0,1fr))}}
+@media(max-width:700px){.ctl{grid-template-columns:minmax(0,1fr)}.ctl>.fields{grid-column:1}.books{grid-template-columns:1fr 1fr}}
+@media(max-width:560px){.trow{gap:6px}.tnode{min-width:0;padding:6px 3px}.tnode .tk{overflow-wrap:anywhere;padding:1px 4px}.tile{padding:8px}.frame{min-height:136px}.map div{grid-template-columns:1fr}.player button,.player select{padding:0 10px}.band{padding-block:18px}}
 </style>
 </head>
 <body>
 <header class="band top"><div class="wrap">
-<h1>minidb 儲存層</h1>
+<h1>minidb B+ Tree</h1>
 </div></header>
 
 <section class="band zone ctlb"><div class="wrap ctl">
@@ -123,26 +127,32 @@ pre .cur{background:var(--cob);color:#fff}
 <h2>操作</h2>
 <div class="row" id="ops"></div>
 <div class="fields">
-<label id="lp">頁號<select id="f-page"></select></label>
-<label id="ls">slot<select id="f-slot"></select></label>
-<label id="lk">key<input type="text" id="f-key" maxlength="40" value="student:dan" autocomplete="off"></label>
-<label id="lt"><span id="ltx">內容</span><input type="text" id="f-text" maxlength="40" value="course:go101" autocomplete="off"></label>
-<label id="ll"><span id="lenlab"></span><input type="range" id="f-len" min="40" max="1600" step="20" value="800"></label>
+<label id="lk">key<input type="text" id="f-key" maxlength="40" value="m" autocomplete="off"></label>
+<label id="lt">value<input type="text" id="f-text" maxlength="40" value="M2" autocomplete="off"></label>
+<label id="ll"><span id="lenlab"></span><input type="range" id="f-len" min="0" max="4100" step="20" value="0"></label>
 <button class="pri" id="go" type="button">執行</button>
 <button id="reset" type="button">重設</button>
 </div>
-<p id="ophelp" style="font-size:14px;color:var(--hot)" hidden></p>
 </div></section>
 
 <main class="band"><div class="wrap main">
 <div class="stage">
 <section>
+<fieldset class="layer ram">
+<legend>RAM</legend>
 <div class="hd"><h2>Buffer Pool</h2><span id="stats"></span></div>
 <div class="books"><div id="lru" data-k="lru"></div><div id="table" data-k="table"></div><div id="free" data-k="free"></div></div>
 <div class="frames" id="frames"></div>
+</fieldset>
 <svg id="pool-wires" aria-hidden="true"></svg>
+<fieldset class="layer dsk">
+<legend>Disk</legend>
 <div class="disk" id="disk"></div>
-<div class="hd" style="margin:6px 0 0"><span>▲ 磁碟檔案</span></div>
+</fieldset>
+</section>
+<section>
+<div class="hd"><h2>B+ Tree</h2></div>
+<div class="tree-wrap" id="tree-wrap"><svg id="tree-wires" aria-hidden="true"></svg><div id="tree" style="display:contents"></div></div>
 </section>
 <section>
 <div class="hd"><h2 id="pt"></h2><span id="ps"></span></div>
@@ -151,10 +161,6 @@ pre .cur{background:var(--cob);color:#fff}
 <div class="bar" id="bar"></div>
 <div class="axis" id="axis"></div>
 <div id="scale" hidden></div>
-<div id="nodebox" hidden>
-<div class="hd"><h2 id="lh"></h2><span>索引是預先建好的，寫入或刪除紀錄不會更新它</span></div>
-<div id="logic" data-k="node"></div>
-</div>
 </section>
 </div>
 <aside class="side">
@@ -181,55 +187,95 @@ pre .cur{background:var(--cob);color:#fff}
 <section class="band"><div class="wrap">
 <h2>架構層級</h2>
 <div class="map">
-<div class="todo"><h3>B+ Tree（Day 12+）</h3><p>把節點串成樹：搜尋、插入、分裂、範圍查詢</p></div>
-<div><h3>B+ Tree 節點（Day 11）</h3><p>一頁一個節點：decode、encode、節點內二分搜尋、選子節點</p></div>
+<div class="todo"><h3>B+ Tree 分裂與範圍（Day 13–15）</h3><p>滿頁分裂、刪除合併、Scan 範圍查詢</p></div>
+<div><h3>B+ Tree 搜尋與插入（Day 12）</h3><p>Tree.Open、withPage、findLeaf、Get、Put（不分裂）</p></div>
+<div><h3>B+ Tree 節點（Day 11）</h3><p>一頁一個節點：decode、encode、節點內二分搜尋、childIndex</p></div>
 <div><h3>Buffer Pool（Day 10）</h3><p>記憶體快取、pin、LRU 換出、dirty 寫回</p></div>
-<div><h3>Slotted Page（Day 9）</h3><p>頁內變長紀錄與穩定 slot 編號</p></div>
-<div><h3>Pager（Day 8）</h3><p>4KB 頁檔讀寫與 free list</p></div>
-<div class="todo"><h3>WAL（Day 18+）</h3><p>當機復原與寫前日誌</p></div>
+<div><h3>Pager（Day 8）</h3><p>4KB 頁檔讀寫、meta 頁、free list</p></div>
+<div class="todo"><h3>WAL（Day 18+）</h3><p>寫前日誌與當機復原</p></div>
 </div>
 </div></section>
 
 <script>
 {
 const CODE={
-"searchNode": [
-"func searchNode(pool *Pool, id page.PageID, key []byte) (page.PageID, []byte, error) {",
-"\tf, err := pool.FetchPage(id)",
+"Tree.Get": [
+"func (t *Tree) Get(key []byte) ([]byte, error) {",
+"\t_, n, err := t.findLeaf(key)",
 "\tif err != nil {",
-"\t\treturn 0, nil, err",
-"\t}",
-"\tn, err := decode(f.Data())",
-"\tpool.UnpinPage(id, false)",
-"\tif err != nil {",
-"\t\treturn 0, nil, err",
-"\t}",
-"\tif !n.leaf {",
-"\t\treturn n.children[n.childIndex(key)], nil, nil",
+"\t\treturn nil, err",
 "\t}",
 "\ti, found := n.search(key)",
 "\tif !found {",
-"\t\treturn 0, nil, ErrNotFound",
+"\t\treturn nil, minidb.ErrNotFound",
 "\t}",
-"\treturn 0, n.vals[i], nil",
+"\treturn n.vals[i], nil",
 "}"
 ],
-"setValue": [
-"func setValue(pool *Pool, id page.PageID, key, val []byte) error {",
-"\tf, err := pool.FetchPage(id)",
+"Tree.Put": [
+"func (t *Tree) Put(key, value []byte) error {",
+"\tid, n, err := t.findLeaf(key)",
 "\tif err != nil {",
 "\t\treturn err",
 "\t}",
-"\tn, err := decode(f.Data())",
-"\tif err == nil {",
-"\t\tif i, found := n.search(key); found {",
-"\t\t\tn.vals[i] = val",
-"\t\t\terr = n.encode(f.Data())",
-"\t\t} else {",
-"\t\t\terr = ErrNotFound",
-"\t\t}",
+"\ti, found := n.search(key)",
+"\tif found {",
+"\t\tn.vals[i] = value",
+"\t} else {",
+"\t\tn.keys = slices.Insert(n.keys, i, key)",
+"\t\tn.vals = slices.Insert(n.vals, i, value)",
 "\t}",
-"\tpool.UnpinPage(id, err == nil)",
+"\treturn t.writeNode(id, n)",
+"}"
+],
+"findLeaf": [
+"func (t *Tree) findLeaf(key []byte) (page.PageID, *node, error) {",
+"\tid := t.root",
+"\tfor range maxDepth {",
+"\t\tn, err := t.readNode(id)",
+"\t\tif err != nil {",
+"\t\t\treturn 0, nil, err",
+"\t\t}",
+"\t\tif n.leaf {",
+"\t\t\treturn id, n, nil",
+"\t\t}",
+"\t\tid = n.children[n.childIndex(key)]",
+"\t}",
+"\treturn 0, nil, ErrTooDeep",
+"}"
+],
+"readNode": [
+"func (t *Tree) readNode(id page.PageID) (*node, error) {",
+"\tvar n *node",
+"\terr := t.withPage(id, func(buf []byte) (bool, error) {",
+"\t\tvar err error",
+"\t\tn, err = decode(buf)",
+"\t\treturn false, err",
+"\t})",
+"\tif err != nil {",
+"\t\treturn nil, fmt.Errorf(\"讀第 %d 頁: %w\", id, err)",
+"\t}",
+"\treturn n, nil",
+"}"
+],
+"writeNode": [
+"func (t *Tree) writeNode(id page.PageID, n *node) error {",
+"\treturn t.withPage(id, func(buf []byte) (bool, error) {",
+"\t\terr := n.encode(buf)",
+"\t\treturn err == nil, err",
+"\t})",
+"}"
+],
+"withPage": [
+"func (t *Tree) withPage(id page.PageID, fn func(buf []byte) (dirty bool, err error)) error {",
+"\tf, err := t.pool.FetchPage(id)",
+"\tif err != nil {",
+"\t\treturn err",
+"\t}",
+"\tdirty, err := fn(f.Data())",
+"\tif uerr := t.pool.UnpinPage(id, dirty); err == nil {",
+"\t\terr = uerr",
+"\t}",
 "\treturn err",
 "}"
 ],
@@ -351,63 +397,6 @@ const CODE={
 "\treturn i",
 "}"
 ],
-"find": [
-"func find(pool *Pool, id page.PageID, slot int) ([]byte, error) {",
-"\tf, err := pool.FetchPage(id)",
-"\tif err != nil {",
-"\t\treturn nil, err",
-"\t}",
-"\tsp := page.LoadSlottedPage(f.Data())",
-"\trec, err := sp.Get(slot)",
-"\tpool.UnpinPage(id, false)",
-"\treturn rec, err",
-"}"
-],
-"write": [
-"func write(pool *Pool, id page.PageID, rec []byte) (int, error) {",
-"\tf, err := pool.FetchPage(id)",
-"\tif err != nil {",
-"\t\treturn 0, err",
-"\t}",
-"\tsp := page.LoadSlottedPage(f.Data())",
-"\tslot, err := sp.Insert(rec)",
-"\tpool.UnpinPage(id, err == nil)",
-"\treturn slot, err",
-"}"
-],
-"remove": [
-"func remove(pool *Pool, id page.PageID, slot int) error {",
-"\tf, err := pool.FetchPage(id)",
-"\tif err != nil {",
-"\t\treturn err",
-"\t}",
-"\tsp := page.LoadSlottedPage(f.Data())",
-"\terr = sp.Delete(slot)",
-"\tpool.UnpinPage(id, err == nil)",
-"\treturn err",
-"}"
-],
-"compact": [
-"func compact(pool *Pool, id page.PageID) error {",
-"\tf, err := pool.FetchPage(id)",
-"\tif err != nil {",
-"\t\treturn err",
-"\t}",
-"\tsp := page.LoadSlottedPage(f.Data())",
-"\tsp.Compact()",
-"\treturn pool.UnpinPage(id, true)",
-"}"
-],
-"addPage": [
-"func addPage(pool *Pool) (page.PageID, error) {",
-"\tf, err := pool.NewPage()",
-"\tif err != nil {",
-"\t\treturn 0, err",
-"\t}",
-"\tpage.NewSlottedPage(f.Data())",
-"\treturn f.ID(), pool.UnpinPage(f.ID(), true)",
-"}"
-],
 "FetchPage": [
 "func (p *Pool) FetchPage(id page.PageID) (*Frame, error) {",
 "\tp.mu.Lock()",
@@ -488,28 +477,6 @@ const CODE={
 "\treturn nil",
 "}"
 ],
-"NewPage": [
-"func (p *Pool) NewPage() (*Frame, error) {",
-"\tp.mu.Lock()",
-"\tdefer p.mu.Unlock()",
-"\ti, err := p.takeFrame()",
-"\tif err != nil {",
-"\t\treturn nil, err",
-"\t}",
-"\tid, err := p.store.Allocate()",
-"\tif err != nil {",
-"\t\tp.free = append(p.free, i)",
-"\t\treturn nil, err",
-"\t}",
-"\tf := p.frames[i]",
-"\tclear(f.data)",
-"\tf.id = id",
-"\tf.pins = 1",
-"\tf.dirty = false",
-"\tp.table[id] = i",
-"\treturn f, nil",
-"}"
-],
 "FlushAll": [
 "func (p *Pool) FlushAll() error {",
 "\tp.mu.Lock()",
@@ -521,438 +488,261 @@ const CODE={
 "\t}",
 "\treturn p.store.Sync()",
 "}"
-],
-"Insert": [
-"func (p *SlottedPage) Insert(rec []byte) (int, error) {",
-"\tn := p.numSlots()",
-"\tslot := -1",
-"\tfor i := 0; i < n; i++ {",
-"\t\tif off, _ := p.slot(i); off == 0 {",
-"\t\t\tslot = i",
-"\t\t\tbreak",
-"\t\t}",
-"\t}",
-"\tneed := len(rec)",
-"\tif slot < 0 {",
-"\t\tneed += slotSize",
-"\t}",
-"\tif need > p.FreeSpace() {",
-"\t\treturn 0, ErrPageFull",
-"\t}",
-"\toff := p.freeEnd() - len(rec)",
-"\tcopy(p.buf[off:], rec)",
-"\tp.setFreeEnd(off)",
-"\tif slot < 0 {",
-"\t\tslot = n",
-"\t\tp.setNumSlots(n + 1)",
-"\t}",
-"\tp.setSlot(slot, off, len(rec))",
-"\treturn slot, nil",
-"}"
-],
-"Get": [
-"func (p *SlottedPage) Get(slot int) ([]byte, error) {",
-"\tif slot < 0 || slot >= p.numSlots() {",
-"\t\treturn nil, fmt.Errorf(\"%w: %d\", ErrBadSlot, slot)",
-"\t}",
-"\toff, length := p.slot(slot)",
-"\tif off == 0 {",
-"\t\treturn nil, fmt.Errorf(\"%w: %d\", ErrBadSlot, slot)",
-"\t}",
-"\treturn bytes.Clone(p.buf[off : off+length]), nil",
-"}"
-],
-"Delete": [
-"func (p *SlottedPage) Delete(slot int) error {",
-"\tif slot < 0 || slot >= p.numSlots() {",
-"\t\treturn fmt.Errorf(\"%w: %d\", ErrBadSlot, slot)",
-"\t}",
-"\tif off, _ := p.slot(slot); off == 0 {",
-"\t\treturn fmt.Errorf(\"%w: %d\", ErrBadSlot, slot)",
-"\t}",
-"\tp.setSlot(slot, 0, 0)",
-"\treturn nil",
-"}"
-],
-"Compact": [
-"func (p *SlottedPage) Compact() {",
-"\tn := p.numSlots()",
-"\trecs := make([][]byte, n)",
-"\tlive := make([]bool, n)",
-"\tfor i := 0; i < n; i++ {",
-"\t\tif off, length := p.slot(i); off != 0 {",
-"\t\t\trecs[i] = bytes.Clone(p.buf[off : off+length])",
-"\t\t\tlive[i] = true",
-"\t\t}",
-"\t}",
-"\tend := PageSize",
-"\tfor i := 0; i < n; i++ {",
-"\t\tif !live[i] {",
-"\t\t\tcontinue",
-"\t\t}",
-"\t\tend -= len(recs[i])",
-"\t\tcopy(p.buf[end:], recs[i])",
-"\t\tp.setSlot(i, end, len(recs[i]))",
-"\t}",
-"\tp.setFreeEnd(end)",
-"}"
-],
-"Allocate": [
-"func (p *Pager) Allocate() (PageID, error) {",
-"\tif id := p.meta.freeHead; id != 0 {",
-"\t\tbuf := make([]byte, PageSize)",
-"\t\tif _, err := p.f.ReadAt(buf, offset(id)); err != nil {",
-"\t\t\treturn 0, err",
-"\t\t}",
-"\t\tnext := PageID(binary.LittleEndian.Uint32(buf[0:4]))",
-"\t\tp.meta.freeHead = next",
-"\t\tif err := p.writeMeta(); err != nil {",
-"\t\t\treturn 0, err",
-"\t\t}",
-"\t\tif _, err := p.f.WriteAt(make([]byte, PageSize), offset(id)); err != nil {",
-"\t\t\treturn 0, err",
-"\t\t}",
-"\t\treturn id, nil",
-"\t}",
-"\tid := PageID(p.meta.numPages)",
-"\tif _, err := p.f.WriteAt(make([]byte, PageSize), offset(id)); err != nil {",
-"\t\treturn 0, err",
-"\t}",
-"\tp.meta.numPages++",
-"\tif err := p.writeMeta(); err != nil {",
-"\t\treturn 0, err",
-"\t}",
-"\treturn id, nil",
-"}"
 ]
 };
 /*ENGINE*/
-const PS=4096,NF=3;
+const PS=4096,NF=3,NH=12;
 const u16=(b,o)=>b[o]|b[o+1]<<8,p16=(b,o,v)=>{b[o]=v&255;b[o+1]=v>>8&255};
 const u32=(b,o)=>(u16(b,o)|u16(b,o+2)<<16)>>>0,p32=(b,o,v)=>{p16(b,o,v&65535);p16(b,o+2,v>>>16)};
 const enc=new TextEncoder,dec=new TextDecoder;
+const cmp=(a,b)=>{for(let i=0;i<a.length&&i<b.length;i++)if(a[i]!==b[i])return a[i]-b[i];return a.length-b.length};
+const label=r=>dec.decode(r).replace(/\.+$/,'')||'（空）';
+const mk=(t,n)=>{const e=enc.encode(t),r=new Uint8Array(Math.max(n,e.length)).fill(46);r.set(e);return r};
 class GoErr extends Error{}
 let S,steps=null,stack=[],viewing=1;
-const clone=s=>({disk:s.disk.map(d=>d.slice()),frames:s.frames.map(f=>({...f,data:f.data.slice()})),free:[...s.free],table:{...s.table},lru:[...s.lru],stats:{...s.stats},out:s.out,nodes:s.nodes,srch:s.srch,n:s.n&&{...s.n,keys:[...s.n.keys],vals:[...s.n.vals],children:[...s.n.children]}});
-// 記一步：執行到哪一行、發生什麼、要標出哪些東西
+const clone=s=>({disk:s.disk.map(d=>d.slice()),frames:s.frames.map(f=>({...f,data:f.data.slice()})),free:[...s.free],table:{...s.table},lru:[...s.lru],stats:{...s.stats},out:s.out,srch:s.srch,n:s.n&&{...s.n,keys:[...s.n.keys],vals:[...s.n.vals],children:[...s.n.children]}});
 const st=(line,say,on=[],fly)=>{if(steps)steps.push({s:clone(S),stack:[...stack],line,say,on,fly,view:viewing})};
 const call=(fn,body)=>{stack.push(fn);try{return body()}finally{stack.pop()}};
 const newPool=()=>({frames:Array.from({length:NF},()=>({id:0,pins:0,dirty:false,data:new Uint8Array(PS)})),free:[0,1,2],table:{},lru:[],stats:{h:0,m:0,e:0,w:0},out:null});
-const numSlots=b=>u16(b,0),freeEnd=b=>u16(b,2),slotAt=(b,i)=>[u16(b,4+i*4),u16(b,6+i*4)];
-const setSlot=(b,i,o,l)=>{p16(b,4+i*4,o);p16(b,6+i*4,l)};
-const freeSpace=b=>freeEnd(b)-(4+numSlots(b)*4);
-
-// ---- Pager ----
-const allocate=()=>call('Allocate',()=>{
-  const m=S.disk[0],id=u32(m,20);
-  if(id){
-    st('if id := p.meta.freeHead; id != 0',`meta 頁的 freeHead 是 ${id}：檔案裡有空頁可以重用，不用把檔案變長。`,['d0','d'+id]);
-    const next=u32(S.disk[id],0);p32(m,20,next);
-    st('p.meta.freeHead = next',`把第 ${id} 頁從 free list 拿下來，freeHead 變成 ${next}${next?'':'（沒有空頁了）'}，立刻寫回第 0 頁。`,['d0']);
-    S.disk[id]=new Uint8Array(PS);
-    st('p.f.WriteAt(make([]byte, PageSize), offset(id)); err != nil {#1',`第 ${id} 頁清成全 0 再交出去。`,['d'+id]);
-    return id;
-  }
-  const n=u32(m,16);S.disk[n]=new Uint8Array(PS);
-  st('id := PageID(p.meta.numPages)',`沒有空頁，在檔案最後面加一頁 0：第 ${n} 頁，從第 ${n*PS} byte 開始。`,['d'+n]);
-  p32(m,16,n+1);
-  st('p.meta.numPages++',`numPages 變成 ${n+1}，寫回第 0 頁。`,['d0']);
-  return n;
-});
 
 // ---- Buffer Pool ----
 const writeBack=i=>call('writeBack',()=>{
   const f=S.frames[i];
-  if(!f.dirty){st('if !f.dirty {',`第 ${f.id} 頁沒改過，磁碟上已經有一樣的內容，不用寫。`,['f'+i]);return}
+  if(!f.dirty){st('if !f.dirty {',`第 ${f.id} 頁沒改過，磁碟上已一致，不用寫。`,['f'+i]);return}
   S.disk[f.id].set(f.data);
-  st('p.store.WritePage(f.id, f.data)',`第 ${f.id} 頁是 dirty，把記憶體的內容寫回檔案第 ${f.id*PS} byte。`,['f'+i,'d'+f.id],['f'+i,'d'+f.id,`第 ${f.id} 頁`]);
+  st('p.store.WritePage(f.id, f.data)',`第 ${f.id} 頁是 dirty，寫回磁碟第 ${f.id*PS} byte。`,['f'+i,'d'+f.id],['f'+i,'d'+f.id,`第 ${f.id} 頁`]);
   f.dirty=false;S.stats.w++;
-  st('f.dirty = false','寫成功了，才能清掉 dirty。',['f'+i]);
+  st('f.dirty = false','寫回成功，清掉 dirty。',['f'+i]);
 });
 const takeFrame=()=>call('takeFrame',()=>{
-  if(S.free.length){const i=S.free.pop();st('p.free = p.free[:n-1]',`有空格，拿 frame ${i} 來用。`,['f'+i,'free']);return i}
-  if(!S.lru.length){st('return 0, ErrNoFreeFrame','LRU 隊伍是空的：每一格都被 pin 住，沒有頁可以換出。',['lru','f0','f1','f2']);throw new GoErr('ErrNoFreeFrame')}
+  if(S.free.length){const i=S.free.pop();st('p.free = p.free[:n-1]',`有空格，拿 frame ${i}。`,['f'+i,'free']);return i}
+  if(!S.lru.length){st('return 0, ErrNoFreeFrame','每一格都被 pin 住，無法換出。',['lru','f0','f1','f2']);throw new GoErr('ErrNoFreeFrame')}
   const i=S.lru.shift(),f=S.frames[i];
-  st('i, ok := p.lru.victim()',`沒有空格了。LRU 隊伍最前面是 frame ${i}：裡面的第 ${f.id} 頁最久沒用，換出它。`,['f'+i,'lru']);
+  st('i, ok := p.lru.victim()',`沒有空格，LRU 最前面是 frame ${i}（第 ${f.id} 頁），換出它。`,['f'+i,'lru']);
   writeBack(i);
   delete S.table[f.id];S.stats.e++;
-  st('delete(p.table, f.id)',`從 page table 刪掉第 ${f.id} 頁，frame ${i} 騰出來了。`,['f'+i,'table']);
+  st('delete(p.table, f.id)',`從 page table 刪掉第 ${f.id} 頁，騰出 frame ${i}。`,['f'+i,'table']);
   return i;
 });
 const fetchPage=id=>call('FetchPage',()=>{
   if(id in S.table){
     const i=S.table[id],f=S.frames[i];
     S.stats.h++;
-    st('if i, ok := p.table[id]; ok {',`查 page table：第 ${id} 頁在 frame ${i}。命中，完全不用碰磁碟。`,['t'+id,'f'+i]);
+    st('if i, ok := p.table[id]; ok {',`命中：第 ${id} 頁就在 frame ${i}，不用讀磁碟。`,['t'+id,'f'+i]);
     S.lru=S.lru.filter(x=>x!==i);f.pins++;
-    st('p.frames[i].pins++',`離開 LRU 隊伍，pins 變成 ${f.pins}：有人在用，不准換出。`,['f'+i,'lru']);
+    st('p.frames[i].pins++',`離開 LRU，pins = ${f.pins}。`,['f'+i,'lru']);
     return i;
   }
   S.stats.m++;
-  st('p.stats.Misses++',`page table 裡沒有第 ${id} 頁。沒命中，要從磁碟讀，先找一格放它。`,['table','d'+id]);
+  st('p.stats.Misses++',`沒命中：第 ${id} 頁不在記憶體，先騰一格。`,['table','d'+id]);
   const i=takeFrame(),f=S.frames[i];
   f.data.set(S.disk[id]);
-  st('p.store.ReadPage(id, f.data)',`從檔案第 ${id} × 4096 = ${id*PS} byte 開始，讀 4096 bytes 進 frame ${i}。`,['d'+id,'f'+i],['d'+id,'f'+i,`第 ${id} 頁`]);
+  st('p.store.ReadPage(id, f.data)',`從檔案 ${id} × 4096 = ${id*PS} byte 讀 4096B 進 frame ${i}。`,['d'+id,'f'+i],['d'+id,'f'+i,`第 ${id} 頁`]);
   Object.assign(f,{id,pins:1,dirty:false});S.table[id]=i;
-  st('p.table[id] = i',`登記：第 ${id} 頁在 frame ${i}，pins = 1。`,['t'+id,'f'+i]);
-  return i;
-});
-const newPage=()=>call('NewPage',()=>{
-  st('i, err := p.takeFrame()','先拿到一格，再去配置頁。順序反了，拿不到格子時會浪費一頁磁碟空間。',['free','lru']);
-  const i=takeFrame(),id=allocate(),f=S.frames[i];
-  f.data.fill(0);Object.assign(f,{id,pins:1,dirty:false});S.table[id]=i;viewing=id;
-  st('clear(f.data)',`frame ${i} 還留著上一頁的內容，先清成 0，再登記成第 ${id} 頁。`,['f'+i,'t'+id]);
+  st('p.table[id] = i',`登記第 ${id} 頁 → frame ${i}，pins = 1。`,['t'+id,'f'+i]);
   return i;
 });
 const unpin=(id,dirty)=>call('UnpinPage',()=>{
   const i=S.table[id],f=S.frames[i];
   if(i===undefined||!f.pins){st('return fmt.Errorf("%w: %d", ErrNotPinned, id)',`第 ${id} 頁沒有被 pin 住。`,[]);throw new GoErr('ErrNotPinned')}
-  if(dirty){f.dirty=true;st('f.dirty = true',`改過內容，標成 dirty。磁碟上的第 ${id} 頁還是舊的，之後才寫回。`,['f'+i,'d'+id])}
+  if(dirty){f.dirty=true;st('f.dirty = true',`標成 dirty，之後換出或 FlushAll 再寫回磁碟。`,['f'+i,'d'+id])}
   f.pins--;
   if(!f.pins)S.lru.push(i);
-  st('f.pins--',f.pins?`pins 變成 ${f.pins}，還有人在用，所以不排進 LRU。`:`用完了，pins 變成 0，frame ${i} 排到 LRU 隊尾。頁還留在記憶體，下次會命中。`,['f'+i,'lru']);
+  st('f.pins--',f.pins?`pins = ${f.pins}，仍在使用中。`:`pins = 0，frame ${i} 排到 LRU 隊尾。`,['f'+i,'lru']);
 });
 const flushAll=()=>call('FlushAll',()=>{
-  st('for _, i := range p.table {','檢查記憶體裡的每一頁，dirty 的就寫回。',['table']);
+  st('for _, i := range p.table {','掃描記憶體裡的所有頁，把 dirty 頁寫回磁碟。',['table']);
   for(const id in S.table)writeBack(S.table[id]);
-  S.out={ok:1,t:'dirty 頁都寫回磁碟了。'};
-  st('return p.store.Sync()','最後 fsync 一次。現在當機也不會丟資料。',[]);
+  S.out={ok:1,t:'所有 dirty 頁已寫回磁碟並 Sync。'};
+  st('return p.store.Sync()','呼叫 Sync() 落盤，現在當機不會丟資料。',[]);
 });
 
-// ---- Slotted page（在 frame 的 data 上操作） ----
-const chk=(fn,b,id,slot)=>{
-  const n=numSlots(b),e='return '+(fn==='Get'?'nil, ':'')+'fmt.Errorf("%w: %d", ErrBadSlot, slot)';
-  if(slot>=n){st(e,`這一頁只有 ${n} 個 slot，沒有 slot ${slot}。`,[]);throw new GoErr('ErrBadSlot')}
-  if(!slotAt(b,slot)[0]){st(e+'#1',`slot ${slot} 的 offset 是 0，代表已經刪除。`,['s'+slot]);throw new GoErr('ErrBadSlot')}
-};
-const get=(b,id,slot)=>call('Get',()=>{
-  chk('Get',b,id,slot);
-  const [o,l]=slotAt(b,slot);
-  st('off, length := p.slot(slot)',`看目錄：slot ${slot} 在頁內第 4 + ${slot} × 4 = ${4+slot*4} byte，裡面寫著 offset = ${o}、length = ${l}。`,['s'+slot]);
-  const r=b.slice(o,o+l);S.out={ok:1,t:`找到 (${id},${slot})：${label(r)}（${l} bytes）`};
-  st('return bytes.Clone(p.buf[off : off+length]), nil',`切出第 ${o} 到 ${o+l} byte，複製一份交出去。`,['r'+slot,'out'],['r'+slot,'out',label(r)]);
-  return r;
-});
-const insert=(b,id,r)=>call('Insert',()=>{
-  const n=numSlots(b);let slot=-1;
-  for(let i=0;i<n;i++)if(!slotAt(b,i)[0]){slot=i;break}
-  st('slot := -1',slot<0?`找有沒有刪掉的 slot：${n} 個都在用，要開一格新的，多付 4 bytes。`:`slot ${slot} 是刪掉的，可以重用，不用多付 4 bytes。`,slot<0?[]:['s'+slot]);
-  const need=r.length+(slot<0?4:0),fs=freeSpace(b);
-  if(need>fs){st('return 0, ErrPageFull',`需要 ${need} bytes，連續空閒只有 ${fs}。放不下，而且這一頁一個 byte 都沒動。`,['free0']);throw new GoErr('ErrPageFull')}
-  st('if need > p.FreeSpace() {',`需要 ${need} bytes，連續空閒有 ${fs}，放得下。`,['free0']);
-  const o=freeEnd(b)-r.length;b.set(r,o);p16(b,2,o);
-  if(slot<0){slot=n;p16(b,0,n+1)}
-  setSlot(b,slot,o,r.length);
-  st('copy(p.buf[off:], rec)',`紀錄從尾端往前放：${o+r.length} − ${r.length} = ${o}，複製到第 ${o} byte。`,['r'+slot],['go','r'+slot,label(r)]);
-  S.out={ok:1,t:`寫入成功，地址是 (${id},${slot})。`};
-  st('p.setSlot(slot, off, len(rec))',`在目錄記下 slot ${slot}：offset = ${o}、length = ${r.length}。freeEnd 也往前移到 ${o}。`,['s'+slot,'hdr']);
-  return slot;
-});
-const del=(b,id,slot)=>call('Delete',()=>{
-  chk('Delete',b,id,slot);
-  const [,l]=slotAt(b,slot);setSlot(b,slot,0,0);
-  S.out={ok:1,t:`已刪除 (${id},${slot})。`};
-  st('p.setSlot(slot, 0, 0)',`只把 slot ${slot} 的 offset 改成 0。那 ${l} bytes 還躺在頁裡變成洞，連續空閒還是 ${freeSpace(b)}。`,['s'+slot]);
-});
-const compactPage=(b,id)=>call('Compact',()=>{
-  const n=numSlots(b),recs=[],before=freeSpace(b);
-  for(let i=0;i<n;i++){const [o,l]=slotAt(b,i);if(o)recs[i]=b.slice(o,o+l)}
-  st('recs[i] = bytes.Clone(p.buf[off : off+length])','先把活著的紀錄都複製出來，免得搬的時候互相蓋掉。',Object.keys(recs).map(i=>'r'+i));
-  let end=PS;
-  for(let i=0;i<n;i++){
-    if(!recs[i])continue;
-    end-=recs[i].length;b.set(recs[i],end);setSlot(b,i,end,recs[i].length);
-    // 只更新要呈現的狀態；freeEnd 跟 Go 一樣最後才改
-    st('p.setSlot(i, end, len(recs[i]))',`slot ${i} 的紀錄放到第 ${end} byte。編號不變，只改 offset。`,['s'+i,'r'+i]);
-  }
-  p16(b,2,end);
-  S.out={ok:1,t:`整理完成，連續空閒從 ${before} 變成 ${freeSpace(b)} bytes。`};
-  st('p.setFreeEnd(end)',`freeEnd = ${end}。洞都併回中間，連續空閒從 ${before} 變成 ${freeSpace(b)} bytes。`,['hdr','free0']);
-});
-const label=r=>dec.decode(r).replace(/\.+$/,'')||'（空）';
-
-// ---- B+ Tree 節點（在 frame 的 data 上 decode / encode） ----
-const NH=12,cmp=(a,b)=>{for(let i=0;i<a.length&&i<b.length;i++)if(a[i]!==b[i])return a[i]-b[i];return a.length-b.length};
+// ---- B+ Tree Node ----
 const nodeSize=n=>n.keys.reduce((t,k,i)=>t+2+k.length+(n.leaf?4+n.vals[i].length:6),NH);
 const NB=(line,say,on)=>{S.n=null;st(line,say,on);throw new GoErr('ErrBadNode')};
 const decode=(b,id)=>call('decode',()=>{
   const t=b[0],nk=u16(b,2),dir=NH+nk*2,leaf=t===2;
-  if(t!==1&&t!==2)NB('return nil, fmt.Errorf("%w: 未知節點類型 %d", ErrBadNode, buf[0])',`第 0 個 byte 是 ${t}。1 是內部節點，2 是葉節點，${t} 都不是，所以這一頁不是節點。`,['hdr']);
-  st('switch buf[0] {',`第 0 個 byte 是 ${t}，這是${leaf?'葉節點':'內部節點'}。`,['hdr']);
-  if(dir>PS)NB('return nil, fmt.Errorf("%w: nkeys=%d 超出頁面大小", ErrBadNode, nkeys)',`nkeys 是 ${nk}，offset 陣列會超出頁面，這一頁不是正常的節點。`,['hdr']);
+  if(t!==1&&t!==2)NB('return nil, fmt.Errorf("%w: 未知節點類型 %d", ErrBadNode, buf[0])',`type = ${t}，不是合法節點。`,['hdr']);
+  st('switch buf[0] {',`type = ${t}（${leaf?'葉節點':'內部節點'}）。`,['hdr']);
+  if(dir>PS)NB('return nil, fmt.Errorf("%w: nkeys=%d 超出頁面大小", ErrBadNode, nkeys)',`nkeys = ${nk} 超出頁面大小。`,['hdr']);
   const n=S.n={id,leaf,next:leaf?u32(b,4):0,keys:[],vals:[],children:leaf?[]:[u32(b,8)]},h=leaf?4:6;
-  st('dirEnd := nodeHeaderSize + nkeys*offsetSize',`有 ${nk} 個 key，offset 陣列到 12 + ${nk} × 2 = ${dir} byte 結束。`+(leaf?'':`最左邊的子節點 children[0] 在 header 裡：第 ${n.children[0]} 頁。`),['hdr']);
+  st('dirEnd := nodeHeaderSize + nkeys*offsetSize',`${nk} 個 key，offset 陣列到 ${dir} byte`+(leaf?'。':`，children[0] = 頁 ${n.children[0]}。`),['hdr']);
   for(let i=0;i<nk;i++){
     const o=u16(b,NH+i*2);
-    if(o<dir||o+h>PS)NB('return nil, fmt.Errorf("%w: cell %d offset=%d 不合法", ErrBadNode, i, off)',`第 ${i} 格的 offset 是 ${o}，不可能是 cell 的位置。`,['hdr']);
+    if(o<dir||o+h>PS)NB('return nil, fmt.Errorf("%w: cell %d offset=%d 不合法", ErrBadNode, i, off)',`cell ${i} 的 offset ${o} 不合法。`,['hdr']);
     const kl=u16(b,o),vl=leaf?u16(b,o+2):0,e=o+h+kl;
-    if(e+vl>PS)NB(`return nil, fmt.Errorf("%w: ${leaf?'葉':'內部'} cell %d 超出頁面", ErrBadNode, i)`,`第 ${i} 個 cell 的長度超出頁面。`,['hdr']);
+    if(e+vl>PS)NB(`return nil, fmt.Errorf("%w: ${leaf?'葉':'內部'} cell %d 超出頁面", ErrBadNode, i)`,`cell ${i} 超出頁面。`,['hdr']);
     const k=b.slice(o+h,e);n.keys.push(k);
     if(leaf)n.vals.push(b.slice(e,e+vl));else n.children.push(u32(b,o+2));
     const line=`n.keys = append(n.keys, bytes.Clone(buf[kStart:${leaf?'vStart':'kStart+klen'}]))`;
-    if(!i)st(line,`offset 陣列第 0 格寫著 ${o}。到第 ${o} byte 讀長度，再把 key${leaf?' 和 value':''} 複製到 Go 的 slice。`,['s0','r0','n0'],['r0','n0',label(k)]);
-    else if(i===nk-1)st(line,nk>2?`第 1 到 ${i} 個 cell 用一樣的方法複製出來。`:'第 1 個 cell 也一樣。',Array.from({length:i},(_,j)=>[`s${j+1}`,`r${j+1}`,`n${j+1}`]).flat());
+    if(!i)st(line,`從 offset[0] = ${o} 複製 cell 0 到記憶體 node。`,['s0','r0','n0'],['r0','n0',label(k)]);
+    else if(i===nk-1)st(line,`其餘 cell 也複製到記憶體 node。`,Array.from({length:i},(_,j)=>[`s${j+1}`,`r${j+1}`,`n${j+1}`]).flat());
   }
-  st('return n, nil','節點完整複製出來了，之後這一頁被換出也不影響它。',['node']);
+  st('return n, nil','解碼完成（皆為複本，可安心 unpin）。',['node']);
   return n;
 });
 const encode=(n,b)=>call('encode',()=>{
   const z=nodeSize(n);
-  if(z>PS){st('return ErrNodeFull',`size() 算出來要 ${z} bytes，一頁只有 4096。頁一個 byte 都沒動。第 13 天會把節點分裂成兩個來解決。`,['node']);throw new GoErr('ErrNodeFull')}
-  st('if n.size() > len(buf) {',`先算大小：要 ${z} bytes，一頁 4096，放得下。確定放得下才動手改頁。`,['node']);
-  b.fill(0);st('clear(buf)','整頁清成 0，不留上一次的內容。',['hdr']);
+  if(z>PS){S.out={ok:0,t:`ErrNodeFull：需要 ${z}B > 4096B，頁未變、不標 dirty（Day 13 會分裂）。`};st('return ErrNodeFull',`需要 ${z} bytes，超過 4096。頁未修改，也不標 dirty（Day 13 會改成分裂）。`,['node','out']);S.n=null;throw new GoErr('ErrNodeFull')}
+  st('if n.size() > len(buf) {',`size() = ${z} bytes ≤ 4096，放得下。`,['node']);
+  b.fill(0);st('clear(buf)','清空整頁為 0。',['hdr']);
   b[0]=n.leaf?2:1;if(n.leaf)p32(b,4,n.next);else p32(b,8,n.children[0]);p16(b,2,n.keys.length);
-  st('le.PutUint16(buf[2:4], uint16(len(n.keys)))',`寫 header：type ${b[0]}、${n.keys.length} 個 key`+(n.leaf?`、next ${n.next||'0（沒有）'}。`:`、first ${n.children[0]}。`),['hdr']);
+  st('le.PutUint16(buf[2:4], uint16(len(n.keys)))',`寫 header：type ${b[0]}、${n.keys.length} 個 key`+(n.leaf?`、next ${n.next}。`:`、first ${n.children[0]}。`),['hdr']);
   let pos=NH+n.keys.length*2;
   n.keys.forEach((k,i)=>{
     const o=pos;p16(b,NH+i*2,o);p16(b,o,k.length);
     if(n.leaf){p16(b,o+2,n.vals[i].length);b.set(k,o+4);b.set(n.vals[i],o+4+k.length);pos+=4+k.length+n.vals[i].length}
     else{p32(b,o+2,n.children[i+1]);b.set(k,o+6);pos+=6+k.length}
     const line='pos += copy(buf[pos:], k)'+(n.leaf?'':'#1');
-    if(!i)st(line,`第 0 個 cell 緊接在 offset 陣列後面，從第 ${o} byte 開始寫，並在 offset 陣列第 0 格記下 ${o}。`,['s0','r0'],['n0','r0',label(k)]);
-    else if(i===n.keys.length-1)st(line,`其餘的 cell 一個接一個往後寫，寫到第 ${pos} byte。`,Array.from({length:i},(_,j)=>[`s${j+1}`,`r${j+1}`]).flat());
+    if(!i)st(line,`寫入 cell 0 到第 ${o} byte，記錄 offset[0] = ${o}。`,['s0','r0'],['n0','r0',label(k)]);
+    else if(i===n.keys.length-1)st(line,`其餘 cell 寫到第 ${pos} byte。`,Array.from({length:i},(_,j)=>[`s${j+1}`,`r${j+1}`]).flat());
   });
 });
 const search=(n,q)=>call('search',()=>{
   let lo=0,hi=n.keys.length;const Q=label(q);S.srch={lo,hi};
-  st('lo, hi := 0, len(n.keys)',`找第一個大於或等於 ${Q} 的位置，答案在 0 到 ${hi} 之間。`,['node']);
+  st('lo, hi := 0, len(n.keys)',`二分搜尋 ${Q}，範圍 [0, ${hi})。`,['node']);
   while(lo<hi){
     const mid=lo+(hi-lo>>1),c=cmp(n.keys[mid],q);S.srch={lo,hi,mid};
-    st('if bytes.Compare(n.keys[mid], key) < 0 {',`看中間的第 ${mid} 個：${label(n.keys[mid])} ${c<0?`比較小，答案在右邊，lo 改成 ${mid+1}。`:`${c?'比較大':'一樣'}，答案是它或在它左邊，hi 改成 ${mid}。`}`,['n'+mid]);
+    st('if bytes.Compare(n.keys[mid], key) < 0 {',`比對 mid=${mid}（${label(n.keys[mid])}）：${c<0?`小於 ${Q}，lo = ${mid+1}`:`大於等於 ${Q}，hi = ${mid}`}。`,['n'+mid]);
     if(c<0)lo=mid+1;else hi=mid;
   }
   const f=lo<n.keys.length&&!cmp(n.keys[lo],q);S.srch={lo,hi};
-  st('found = lo < len(n.keys)',`lo 和 hi 碰在一起，位置是 ${lo}。`+(f?'那裡的 key 完全一樣，found = true。':lo<n.keys.length?`那裡是 ${label(n.keys[lo])}，不一樣，found = false。`:'已經在最後面，found = false。'),[lo<n.keys.length?'n'+lo:'nend']);
+  st('found = lo < len(n.keys)',`收斂在位置 ${lo}，found = ${f}。`,[lo<n.keys.length?'n'+lo:'nend']);
   return [lo,f];
 });
 const childIndex=(n,q)=>call('childIndex',()=>{
   const [i,f]=search(n,q),c=f?i+1:i;
-  st(f?'return i + 1':'return i#1',f?`剛好等於分隔 key，要往右邊走：children[${c}]。`:`走這個 key 左邊的 children[${c}]。`.replace('這個 key 左邊',i<n.keys.length?label(n.keys[i])+' 左邊':'最右邊'),['c'+c]);
+  st(f?'return i + 1':'return i#1',f?`剛好等於分隔 key，往右走 children[${c}]。`:`往左走 children[${c}]。`,['c'+c]);
   return c;
 });
-// 借頁 → decode → 還頁；失敗回傳 undefined
-const loadNode=id=>{
-  viewing=id;S.out=S.n=S.srch=null;
-  st('f, err := pool.FetchPage(id)',`先跟 Buffer Pool 借第 ${id} 頁。`,['d'+id]);
-  const [i,ok]=attempt(()=>fetchPage(id));return ok?S.frames[i]:undefined;
-};
-const seek=(id,q)=>call('searchNode',()=>{
-  const f=loadNode(id);if(!f)return {};
-  const [n,ok]=attempt(()=>decode(f.data,id));unpin(id,false);
-  if(!ok)return {};
-  if(!n.leaf){
-    const c=childIndex(n,q),next=n.children[c];S.out={ok:1,t:`${label(q)} 要往第 ${next} 頁找。`};
-    st('return n.children[n.childIndex(key)], nil, nil',`內部節點只負責指路：下一站是第 ${next} 頁。`,['c'+c,'d'+next],['c'+c,'d'+next,`第 ${next} 頁`]);
-    return {next};
-  }
-  const [i,found]=search(n,q);
-  if(!found){S.out={ok:0,t:`ErrNotFound：第 ${id} 頁沒有 ${label(q)}。`};st('return 0, nil, ErrNotFound','葉節點裡沒有，就是真的沒有這個 key。',[]);return {}}
-  S.out={ok:1,t:`找到 ${label(q)}，value 是 ${label(n.vals[i])}`};
-  st('return 0, n.vals[i], nil',`在葉節點找到了，value 是 ${label(n.vals[i])}。`,['n'+i,'out'],['n'+i,'out',label(n.vals[i])]);
-  return {val:n.vals[i]};
+
+// ---- B+ Tree（Day 12） ----
+const treeWithPage=(id,fn)=>call('withPage',()=>{
+  viewing=id;
+  st('f, err := t.pool.FetchPage(id)',`withPage 借出第 ${id} 頁。`,['d'+id]);
+  const i=fetchPage(id),f=S.frames[i];
+  let dirty=false,res;
+  try{[dirty,res]=fn(f.data)}
+  catch(e){unpin(id,false);throw e}
+  unpin(id,dirty);
+  return res;
 });
-const setValue=(id,q,v)=>call('setValue',()=>{
-  const f=loadNode(id);if(!f)return false;
-  const [,ok]=attempt(()=>{
-    const n=decode(f.data,id),[i,found]=search(n,q);
-    if(!found){st('err = ErrNotFound','沒有這個 key。新增 key 是第 12 天的內容，這裡只能改已經有的。',[]);throw new GoErr('ErrNotFound')}
-    n.vals[i]=v;S.srch=null;
-    st('n.vals[i] = val',`只改記憶體裡的 node：第 ${i} 個 value 換成 ${label(v)}（${v.length} bytes）。頁還沒變。`,['n'+i]);
-    encode(n,f.data);S.out={ok:1,t:`${label(q)} 的 value 改好了。`};
-  });
-  unpin(id,ok);return ok;
+const readNode=id=>call('readNode',()=>treeWithPage(id,b=>[false,decode(b,id)]));
+const writeNode=(id,n)=>call('writeNode',()=>treeWithPage(id,b=>{encode(n,b);return [true,undefined]}));
+const findLeaf=q=>call('findLeaf',()=>{
+  let id=u32(S.disk[0],24);
+  st('id := t.root',`從 meta.root（第 ${id} 頁）出發。`,['d0','d'+id]);
+  for(let step=0;step<32;step++){
+    const n=readNode(id);
+    if(n.leaf){
+      st('if n.leaf {',`第 ${id} 頁是葉節點，抵達目標葉。`,['d'+id,'node']);
+      return [id,n];
+    }
+    const c=childIndex(n,q),next=n.children[c];
+    st('id = n.children[n.childIndex(key)]',`往下一層：第 ${next} 頁。`,['c'+c,'d'+next],['c'+c,'d'+next,`頁 ${next}`]);
+    id=next;
+  }
+  st('return 0, nil, ErrTooDeep','超過 32 層。',[]);
+  throw new GoErr('ErrTooDeep');
+});
+const treeGet=q=>call('Tree.Get',()=>{
+  S.out=S.n=S.srch=null;
+  const [,n]=findLeaf(q);
+  const [i,found]=search(n,q);
+  if(!found){
+    S.out={ok:0,t:`ErrNotFound：找不到 ${label(q)}。`};
+    st('return nil, minidb.ErrNotFound',`葉節點裡沒有 ${label(q)}。`,[]);
+    throw new GoErr('ErrNotFound');
+  }
+  S.out={ok:1,t:`Get(${label(q)}) = ${label(n.vals[i])}`};
+  st('return n.vals[i], nil',`找到 ${label(q)} = ${label(n.vals[i])}。`,['n'+i,'out'],['n'+i,'out',label(n.vals[i])]);
+  return n.vals[i];
+});
+const treePut=(q,v)=>call('Tree.Put',()=>{
+  S.out=S.n=S.srch=null;
+  const [id,n]=findLeaf(q);
+  const [i,found]=search(n,q);
+  S.srch=null;
+  if(found){
+    n.vals[i]=v;
+    st('n.vals[i] = value',`覆寫位置 ${i}：${label(q)} = ${label(v)}（${v.length}B）。`,['n'+i]);
+  }else{
+    n.keys.splice(i,0,q);n.vals.splice(i,0,v);
+    st('n.keys = slices.Insert(n.keys, i, key)',`插入位置 ${i}：${label(q)} = ${label(v)}（維持有序）。`,['n'+i]);
+  }
+  writeNode(id,n);
+  S.out={ok:1,t:`Put(${label(q)}) 完成（第 ${id} 頁）。`};
+  st('return t.writeNode(id, n)',`已寫回第 ${id} 頁。`,['d'+id,'out']);
 });
 
-// ---- 五個把它們串起來的函式，加上展示用的操作 ----
-const LOAD='sp := page.LoadSlottedPage(f.Data())';
-const withPage=(fn,id,body)=>call(fn,()=>{
-  viewing=id;S.out=null;
-  st('f, err := pool.FetchPage(id)',`先跟 Buffer Pool 借第 ${id} 頁。`,['d'+id]);
-  let i;try{i=fetchPage(id)}catch(e){fail(e);return}
-  st(LOAD,`拿到的就是 frame ${i} 的記憶體，把這 4096 bytes 當成 slotted page 來看。`,['f'+i,'hdr']);
-  return body(S.frames[i].data);
-});
-const HELP={ErrNoFreeFrame:'先放掉一頁（unpin）才能再借。',ErrPageFull:'可以先整理這一頁，或寫到別頁。',ErrBadSlot:'這個地址沒有資料。',ErrBadNode:'這一頁不是正常的 B+ Tree 節點。',ErrNodeFull:'一頁放不下，頁的內容沒有變。',ErrNotFound:'節點裡沒有這個 key。'};
-const fail=e=>{if(!(e instanceof GoErr))throw e;S.out={ok:0,t:`${e.message}：${HELP[e.message]||''}`}};
+const HELP={ErrNoFreeFrame:'全部被 pin 住。',ErrBadNode:'不是合法 B+ Tree 節點。',ErrNodeFull:'一頁放不下，頁未變、不標 dirty（Day 13 會分裂）。',ErrNotFound:'找不到這個 key。',ErrTooDeep:'樹太深。'};
+const fail=e=>{if(!(e instanceof GoErr))throw e;if(!S.out)S.out={ok:0,t:`${e.message}：${HELP[e.message]||''}`};if(steps&&steps.length&&!steps.at(-1).s.out)steps.at(-1).s.out=S.out};
 const attempt=f=>{try{return [f(),true]}catch(e){fail(e);return [undefined,false]}};
 const OPS={
-  seek,setValue,
-  find:(id,slot)=>withPage('find',id,b=>{const [r]=attempt(()=>get(b,id,slot));unpin(id,false);return r}),
-  write:(id,slot,r)=>withPage('write',id,b=>{const [s,ok]=attempt(()=>insert(b,id,r));unpin(id,ok);return s}),
-  remove:(id,slot)=>withPage('remove',id,b=>{const [,ok]=attempt(()=>del(b,id,slot));unpin(id,ok)}),
-  compact:id=>withPage('compact',id,b=>{compactPage(b,id);unpin(id,true)}),
-  addPage:()=>call('addPage',()=>{
-    S.out=null;let i;try{i=newPage()}catch(e){fail(e);return}
-    const f=S.frames[i];p16(f.data,0,0);p16(f.data,2,PS);
-    S.out={ok:1,t:`新的一頁是第 ${f.id} 頁，可以開始寫資料。`};
-    st('page.NewSlottedPage(f.Data())','寫下空的 header：numSlots = 0、freeEnd = 4096。',['f'+i,'hdr']);
-    unpin(f.id,true);return f.id}),
+  get:q=>{const [v]=attempt(()=>treeGet(q));return v},
+  put:(q,v)=>attempt(()=>treePut(q,v)),
   flush:()=>{flushAll()},
-  hold:id=>{viewing=id;S.out=null;const [,ok]=attempt(()=>fetchPage(id));if(ok)S.out={ok:0,t:`第 ${id} 頁被借走，還沒還。`};st('',ok?`故意不還：第 ${id} 頁一直被 pin 住。`:'借不到。',ok?['f'+S.table[id]]:[])},
-  release:id=>{viewing=id;S.out=null;attempt(()=>unpin(id,false))},
   crash:()=>{
     const lost=S.frames.filter(f=>S.table[f.id]!==undefined&&f.dirty).map(f=>f.id);
     const o=S.stats;Object.assign(S,newPool());S.stats=o;S.n=S.srch=null;
-    S.out={ok:0,t:lost.length?`第 ${lost.join('、')} 頁還沒寫回的修改不見了。`:'記憶體清空，但沒有 dirty 頁，所以沒丟資料。'};
-    st('','程式當掉，記憶體全部消失，只剩磁碟上的內容。'+(lost.length?`第 ${lost.join('、')} 頁的修改還沒寫回，救不回來。第 18 天的 WAL 就是要解決這件事。`:''),['f0','f1','f2'])}
+    S.out={ok:0,t:lost.length?`當機：第 ${lost.join('、')} 頁未寫回的修改遺失（等 Day 18 WAL）。`:'當機：記憶體清空，無 dirty 頁遺失。'};
+    st('',S.out.t,['f0','f1','f2']);
+  }
 };
-const mk=(t,n)=>{const e=enc.encode(t),r=new Uint8Array(Math.max(n,e.length)).fill(46);r.set(e);return r};
+
+// 初始化為 Day 12 的三層樹：
+// 頁 0: meta (root=1, numPages=8)
+// 頁 1: 根內部節點 (頁2) "m" (頁3)
+// 頁 2: 內部節點 (頁4) "g" (頁5)    頁 3: 內部節點 (頁6) "t" (頁7)
+// 頁 4: 葉 [a=A, c=C]→5  頁 5: 葉 [g=G, i=I]→6  頁 6: 葉 [m=M, p=P]→7  頁 7: 葉 [t=T, x=X]→0
 const init=()=>{
   steps=null;const meta=new Uint8Array(PS);
-  meta.set(enc.encode('MINIDBPG'));p32(meta,8,1);p32(meta,12,PS);p32(meta,16,11);p32(meta,20,6);p32(meta,24,7);
-  S={disk:[meta,...Array.from({length:10},()=>new Uint8Array(PS))],...newPool(),nodes:[7,8,9,10],n:null,srch:null};
-  for(let i=1;i<6;i++)p16(S.disk[i],2,PS);
-  [[1,'course:db101',500],[1,'course:os201',700],[1,'course:ai301',300],[2,'student:amy',900],[2,'student:ben',900],[2,'student:cat',900],[2,'student:dan',900],
-   [3,'enroll:1',640],[4,'course:ml410',420],[4,'course:net220',760],[4,'course:web150',560],[5,'student:eve',1200]].forEach(([p,t,n])=>OPS.write(p,0,mk(t,n)));
-  OPS.remove(2,1);OPS.flush();
-  // 預先建好的索引：第 7 頁是根，第 8、9、10 頁是葉，value 是紀錄的地址
-  const K=t=>enc.encode(t),leaf=(id,next,...kv)=>encode({leaf:true,next,keys:kv.map(x=>K(x[0])),vals:kv.map(x=>K(x[1]))},S.disk[id]);
-  leaf(8,9,['course:ai301','(1,2)'],['course:db101','(1,0)'],['course:ml410','(4,0)'],['course:net220','(4,1)']);
-  leaf(9,10,['course:os201','(1,1)'],['course:web150','(4,2)'],['enroll:1','(3,0)'],['enroll:2','(3,1)']);
-  leaf(10,0,['student:amy','(2,0)'],['student:cat','(2,2)'],['student:dan','(2,3)'],['student:eve','(5,0)']);
-  encode({leaf:false,next:0,keys:[K('course:os201'),K('student:amy')],children:[8,9,10]},S.disk[7]);
-  Object.assign(S,newPool());
-  OPS.find(1,0);OPS.write(3,0,mk('enroll:2',640));OPS.find(2,0);
-  S.stats={h:0,m:0,e:0,w:0};S.out=null;
+  meta.set(enc.encode('MINIDBPG'));p32(meta,8,1);p32(meta,12,PS);p32(meta,16,8);p32(meta,20,0);p32(meta,24,1);
+  S={disk:[meta,...Array.from({length:7},()=>new Uint8Array(PS))],...newPool(),n:null,srch:null};
+  const K=t=>enc.encode(t);
+  const leaf=(id,next,...kv)=>encode({leaf:true,next,keys:kv.map(x=>K(x[0])),vals:kv.map(x=>K(x[1]))},S.disk[id]);
+  const intr=(id,ch,...ks)=>encode({leaf:false,next:0,keys:ks.map(K),children:ch},S.disk[id]);
+  leaf(4,5,['a','A'],['c','C']);
+  leaf(5,6,['g','G'],['i','I']);
+  leaf(6,7,['m','M'],['p','P']);
+  leaf(7,0,['t','T'],['x','X']);
+  intr(2,[4,5],'g');
+  intr(3,[6,7],'t');
+  intr(1,[2,3],'m');
+  // 預熱：先讀過 "a"，讓 Buffer Pool 初始裝滿 3 頁（根 1、內部 2、葉 4）
+  OPS.get(K('a'));
+  S.stats={h:0,m:0,e:0,w:0};S.out=null;S.n=S.srch=null;viewing=1;
 };
 /*END*/
 
-// 從根往下，一次走一個節點，拿到地址後再去讀紀錄
-const lookup=t=>{const q=enc.encode(t);let r=OPS.seek(7,q);if(r.next)r=OPS.seek(r.next,q);const m=r.val&&/^\((\d+),(\d+)\)$/.exec(label(r.val));if(m)OPS.find(+m[1],+m[2])};
-const NSC=5,SC=[
- ['從 key 找到紀錄','找 student:dan：根 → 葉 → 紀錄。',()=>lookup('student:dan')],
- ['等於分隔 key','找 course:os201：跟分隔 key 一樣，要往右走。',()=>lookup('course:os201')],
- ['改 value，整頁重寫','decode → 改 slice → encode。',()=>{OPS.setValue(9,enc.encode('enroll:1'),mk('waitlist',300))}],
- ['節點放不下','value 太大，encode 回傳 ErrNodeFull，頁不變。',()=>{OPS.setValue(9,enc.encode('enroll:1'),mk('waitlist',4040))}],
- ['不是節點的頁','把放紀錄的第 1 頁當成節點來讀，decode 會擋下。',()=>{OPS.seek(1,enc.encode('course:db101'))}],
- ['換出一頁再讀','找 (4,1)：不在記憶體，換出最久沒用的第 1 頁。',()=>{OPS.find(4,1)}],
- ['命中','找 (2,0)：頁已經在記憶體。',()=>{OPS.find(2,0)}],
- ['換出 dirty 頁','連續讀第 4、5 頁，第 3 頁改過，換出前要先寫回。',()=>{OPS.find(4,1);OPS.find(5,0)}],
- ['寫入','在第 1 頁加一筆 800 bytes 的紀錄。',()=>{OPS.write(1,0,mk('course:go101',800))}],
- ['刪除並重用 slot','刪掉 (1,1)，再寫一筆，會拿到同一個 slot。',()=>{OPS.remove(1,1);OPS.write(1,0,mk('course:go101',600))}],
- ['放不下就整理','第 2 頁有洞但不連續：先失敗，整理後就放得下。',()=>{const r=mk('student:fay',800);OPS.write(2,0,r);OPS.compact(2);OPS.write(2,0,r)}],
- ['全部被 pin 住','三頁都借走不還，第四頁就借不到。',()=>{OPS.hold(1);OPS.hold(2);OPS.hold(3);OPS.find(4,1);OPS.release(1);OPS.find(4,1)}],
- ['當機','寫入後還沒寫回就當機，資料不見了。',()=>{OPS.write(1,0,mk('course:go101',400));OPS.crash();OPS.find(1,3)}],
+const SC=[
+ ['Get 找到','查 "m"：根(頁1) 等於分隔 key 往右 → 頁3 → 頁6 找到 "M"。',()=>{OPS.get(enc.encode('m'))}],
+ ['Get 找不到','查 "n"：根(頁1) → 頁3 → 頁6 找不到，回 ErrNotFound。',()=>{OPS.get(enc.encode('n'))}],
+ ['Put 新增','寫入 "n" = "N"：走三層到頁 6，有序插入並標 dirty。',()=>{OPS.put(enc.encode('n'),enc.encode('N'))}],
+ ['Put 覆寫','覆寫 "m" = "M2"：更新頁 6 的 value 並標 dirty。',()=>{OPS.put(enc.encode('m'),enc.encode('M2'))}],
+ ['葉滿（ErrNodeFull）','把 "m" 換成 4080B：encode 拒絕、頁未動、不標 dirty。',()=>{OPS.put(enc.encode('m'),mk('big',4080))}],
+ ['當機遺失 dirty','Put("n","N") 後未 FlushAll 就當機，重查變 ErrNotFound。',()=>{OPS.put(enc.encode('n'),enc.encode('N'));OPS.crash();OPS.get(enc.encode('n'))}],
 ];
-const OP=[['seek','在節點裡找 key',1,0,0,'走一個節點。','all',1],['setValue','改 value',1,0,1,'decode、改掉、encode。','leaf',1],['find','用地址找',1,1,0,'用地址讀一筆資料。'],['write','寫紀錄',1,0,1,'放進指定的頁，slot 由程式決定。'],['remove','刪紀錄',1,1,0,'只標記 slot，不搬資料。'],['compact','整理一頁',1,0,0,'把刪除留下的洞併成連續空間。'],['addPage','新增一頁',0,0,0,'優先重用 free list 裡的空頁。'],['flush','全部寫回',0,0,0,'FlushAll：把 dirty 頁寫回磁碟。'],['hold','借著不還',1,0,0,'只 FetchPage，不 UnpinPage。','all'],['release','還一頁',1,0,0,'對借著不還的頁呼叫 UnpinPage。','all'],['crash','當機',0,0,0,'清空記憶體，只留磁碟上的內容。']];
+const OP=[
+ ['get','Get',1,0],
+ ['put','Put',1,1],
+ ['flush','FlushAll',0,0],
+ ['crash','當機',0,0],
+];
 
 const $=i=>document.getElementById(i),esc=s=>String(s).replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
 const calm=matchMedia('(prefers-reduced-motion:reduce)');
-let list=[],at=0,timer=0,op='seek',view=7,sel=1,scen=0,follow=false;
-const pages=s=>s.disk.length,isFree=(s,id)=>{const seen=[];let n=u32(s.disk[0],20);while(n&&!seen.includes(n)){seen.push(n);n=u32(s.disk[n],0)}return seen.includes(id)};
+let list=[],at=0,timer=0,op='get',view=1,sel=0,scen=0,follow=false;
 const bytes=(s,id)=>id in s.table?s.frames[s.table[id]].data:s.disk[id];
-// 一頁裡的紀錄與洞，依位置排好
-const layout=b=>{
-  const n=Math.min(numSlots(b),1023),live=[],out=[];
-  for(let i=0;i<n;i++){const [o,l]=slotAt(b,i);if(o)live.push({i,o,l})}
-  live.sort((a,c)=>a.o-c.o);let p=freeEnd(b)||PS;
-  for(const r of live){if(r.o>p)out.push({o:p,l:r.o-p});out.push(r);p=Math.max(p,r.o+r.l)}
-  if(p<PS)out.push({o:p,l:PS-p});return out};
 const pc=n=>n/PS*100+'%';
-const mini=b=>`<span class="mini">${layout(b).map(x=>`<i class="${x.i===undefined?'dead':''}" style="left:${pc(x.o)};width:${pc(x.l)}"></i>`).join('')}</span>`;
-const thumb=(s,id,b)=>isNode(s,id)?nodeMini(b):mini(b);
 const hex=(b,o,n)=>[...b.slice(o,o+n)].map(x=>x.toString(16).padStart(2,'0')).join(' ');
 const cur=()=>list[at]?.s||S;
+const cells=b=>{const leaf=b[0]===2,h=leaf?4:6,nk=b[0]===1||leaf?u16(b,2):0,dir=NH+nk*2;
+  return {leaf,nk,dir,c:Array.from({length:nk},(_,i)=>{const o=u16(b,NH+i*2);if(o<dir)return null;const kl=u16(b,o),e=o+h+kl,vl=leaf?u16(b,o+2):0;
+    return {i,o,l:h+kl+vl,k:b.slice(o+h,e),v:leaf?b.slice(e,e+vl):null,ch:leaf?0:u32(b,o+2)}}).filter(Boolean)}};
+const usedOf=N=>N.c.reduce((m,x)=>Math.max(m,x.o+x.l),N.dir);
+const nodeMini=(b,win)=>`<span class="mini"><i style="left:0;width:max(3px,${pc(usedOf(cells(b)))})"></i>${win?`<u style="width:${pc(win)}"></u>`:''}</span>`;
+const card=(h,n,p)=>`<div><h3>${h}</h3><div class="num">${n}</div><p>${p}</p></div>`;
 
 function draw(){
   const s=cur(),x=list[at]||{on:[],stack:[],line:'',say:''},c=s.stats,old=new Map;
@@ -964,18 +754,19 @@ function draw(){
   $('frames').innerHTML=order.map(i=>{
     const f=s.frames[i],has=s.table[f.id]===i,em=s.free.includes(i);
     if(!has)return `<div class="tile frame empty" data-k="f${i}" data-m="fm${i}"><small>frame ${i}</small><b>${em?'空':'已騰出'}</b></div>`;
-    return `<button type="button" class="tile frame${f.dirty?' dirty':''}${f.id===view?' view':''}" data-k="f${i}" data-m="fm${i}" data-v="${f.id}"><small>frame ${i}</small><b>第 ${f.id} 頁</b>${thumb(s,f.id,f.data)}<span>pins ${f.pins}</span>${f.dirty?'<span class="hotx">dirty</span>':f.data.every((v,j)=>v===s.disk[f.id][j])?'':'<span class="hotx">未標 dirty</span>'}</button>`}).join('');
+    return `<button type="button" class="tile frame${f.dirty?' dirty':''}${f.id===view?' view':''}" data-k="f${i}" data-m="fm${i}" data-v="${f.id}"><small>frame ${i}</small><b>頁 ${f.id}${f.id===u32(s.disk[0],24)?'（根）':''}</b>${nodeMini(f.data)}<span>pins ${f.pins}</span>${f.dirty?'<span class="hotx">dirty</span>':''}</button>`}).join('');
   const idxTbl=(r1,r2,cols,empty)=>`<table class="idxtbl"><tr><td class="lbl">${r1}</td>${cols.length?cols.map(c=>`<th${c.a||''}>${c.h}</th>`).join(''):`<th>${empty}</th>`}</tr><tr><td class="lbl">${r2}</td>${cols.length?cols.map(c=>`<td${c.a||''}>${c.v}</td>`).join(''):`<td>—</td>`}</tr></table>`;
   const tableOrder=order.filter(i=>s.table[s.frames[i].id]===i);
   $('lru').innerHTML='<strong>LRU</strong>'+idxTbl('frame','頁',s.lru.map(i=>({h:i,v:s.frames[i].id,a:` data-m="l${i}"`})),'空');
   $('table').innerHTML='<strong>page table</strong>'+idxTbl('頁','frame',tableOrder.map(i=>({h:s.frames[i].id,v:i,a:` data-k="t${s.frames[i].id}"`})),'空');
   $('free').innerHTML='<strong>free</strong>'+idxTbl('frame','狀態',s.free.map(i=>({h:i,v:'空'})),'無');
-  $('disk').innerHTML=s.disk.map((b,id)=>`<button type="button" class="tile${id===view?' view':''}" data-k="d${id}" data-v="${id}"><b>頁 ${id}</b><small>${id===0?'meta':isFree(s,id)?'空頁':isNode(s,id)?b[0]===1?'內部':'葉':'紀錄'}</small>${id===0||isFree(s,id)?'<span class="mini none"></span>':thumb(s,id,b)}<small class="mono">${id*PS}</small></button>`).join('');
+  const rootId=u32(s.disk[0],24);
+  $('disk').innerHTML=s.disk.map((b,id)=>`<button type="button" class="tile${id===view?' view':''}" data-k="d${id}" data-v="${id}"><b>頁 ${id}</b><small>${id===0?'meta':id===rootId?'根':b[0]===1?'內部':'葉'}</small>${id===0?'<span class="mini none"></span>':nodeMini(b)}<small class="mono">${id*PS}</small></button>`).join('');
   drawPoolWires(s);
+  drawTree(s);
   drawPage(s);
-  // 程式
   const fn=x.stack.at(-1);
-  $('stack').innerHTML=x.stack.length?x.stack.map((f,i)=>i===x.stack.length-1?`<b>${f}</b>`:f).join(' → '):'展示用的操作，沒有對應的 Go 函式';
+  $('stack').innerHTML=x.stack.length?x.stack.map((f,i)=>i===x.stack.length-1?`<b>${f}</b>`:f).join(' → '):'—';
   const [pat,nth=0]=(x.line||'').split('#'),src=CODE[fn]||[];let k=-1,cnt=0;
   if(pat)src.some((l,i)=>l.includes(pat)&&cnt++==nth&&(k=i,true));
   $('code').innerHTML=src.map((l,i)=>`<div class="${i===k?'cur':''}">${esc(l)||' '}</div>`).join('');
@@ -988,7 +779,7 @@ function draw(){
   $('prev').disabled=!at;$('next').disabled=at>=list.length-1;
   $('play').textContent=timer?'暫停':at>=list.length-1?'重播':'播放';
   mark(x.on);
-  fields(s);
+  fields();
   if(calm.matches)return;
   document.querySelectorAll('[data-m]').forEach(e=>{const a=old.get(e.dataset.m),b=e.getBoundingClientRect();
     if(!a)e.animate([{opacity:0},{opacity:1}],400);
@@ -996,10 +787,72 @@ function draw(){
 }
 function mark(on){
   document.querySelectorAll('.on').forEach(e=>e.classList.remove('on'));
-  for(const k of on)document.querySelectorAll(`[data-k="${k}"]`).forEach(e=>e.classList.add('on'));
+  for(const k of on){
+    document.querySelectorAll(`[data-k="${k}"]`).forEach(e=>e.classList.add('on'));
+    const m=/^d(\d+)$/.exec(k);
+    if(m)document.querySelectorAll(`[data-tn="${m[1]}"]`).forEach(e=>e.classList.add('on'));
+  }
+}
+function drawTree(s){
+  const rootId=u32(s.disk[0],24),levels=[],seen=new Set;
+  const childTag=new Map;
+  if(s.n&&!s.n.leaf)s.n.children.forEach((cid,i)=>childTag.set(cid,`c${i}`));
+  let curIds=rootId?[rootId]:[];
+  for(let lv=0;lv<4&&curIds.length;lv++){
+    const row=[],next=[];
+    for(const id of curIds){
+      if(!id||id>=s.disk.length||seen.has(id))continue;
+      seen.add(id);
+      const b=bytes(s,id),N=cells(b),live=s.n&&s.n.id===id;
+      const dirty=id in s.table&&s.frames[s.table[id]].dirty;
+      const items=live?s.n.keys.map((k,i)=>({k,v:s.n.leaf?s.n.vals[i]:null})):N.c;
+      const kids=live?(s.n.leaf?[]:s.n.children):(N.leaf?[]:[u32(b,8),...N.c.map(x=>x.ch)]);
+      row.push({id,leaf:live?s.n.leaf:N.leaf,next:live?s.n.next:(N.leaf?u32(b,4):0),items,kids,dirty,live});
+      kids.forEach(k=>next.push(k));
+    }
+    if(row.length)levels.push(row);
+    curIds=next;
+  }
+  const fmt=x=>{const k=label(x.k);if(!x.v)return esc(k);const v=label(x.v);return `${esc(k)}=${esc(v.length>5?v.slice(0,4)+'…':v)}`};
+  $('tree').innerHTML=levels.map((row,lv)=>`<div class="trow">${row.map(n=>{
+    const q=n.live&&s.srch;
+    const tag=i=>q?['lo','mid','hi'].filter(t=>q[t]===i).map(t=>`<em>${t}</em>`).join(''):'';
+    const out=q?i=>i<q.lo||i>q.hi||i===q.hi&&q.mid!==undefined:()=>false;
+    const dk=n.live?' data-k="node"':childTag.has(n.id)?` data-k="${childTag.get(n.id)}"`:'';
+    const ks=n.items.map((x,i)=>`<span class="tk${out(i)?' dim':''}"${n.live?` data-k="n${i}"`:''}>${fmt(x)}${tag(i)}</span>`).join('')+
+      (q&&tag(n.items.length)?`<span class="tk" data-k="nend">${tag(n.items.length)}</span>`:'');
+    return `<button type="button" class="tnode${n.id===view?' view':''}${n.dirty?' dirty':''}" data-tn="${n.id}" data-v="${n.id}"${dk}><b>頁 ${n.id}${!lv?' · 根':''}</b><span class="tkeys">${ks||'<span class="tk">—</span>'}</span></button>`;
+  }).join('')}</div>`).join('');
+  drawTreeWires(levels);
+}
+function drawTreeWires(levels){
+  const wrap=$('tree-wrap').getBoundingClientRect();
+  const defs='<defs><marker id="ta-def" viewBox="0 0 8 8" refX="6" refY="4" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 1L7 4L0 7z" fill="var(--line)"/></marker><marker id="ta-on" viewBox="0 0 8 8" refX="6" refY="4" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 1L7 4L0 7z" fill="var(--cobink)"/></marker></defs>';
+  let paths='';
+  for(const row of levels){
+    for(const n of row){
+      const P=document.querySelector(`[data-tn="${n.id}"]`)?.getBoundingClientRect();
+      if(!P)continue;
+      n.kids.forEach((cid,idx)=>{
+        const C=document.querySelector(`[data-tn="${cid}"]`)?.getBoundingClientRect();
+        if(!C)return;
+        const x1=P.left+P.width*(idx+1)/(n.kids.length+1)-wrap.left,y1=P.bottom-wrap.top;
+        const x2=C.left+C.width/2-wrap.left,y2=C.top-wrap.top-2,dy=y2-y1;
+        const hi=n.id===view||cid===view;
+        paths+=`<path d="M${x1} ${y1}C${x1} ${y1+dy*.55} ${x2} ${y1+dy*.45} ${x2} ${y2}" fill="none" stroke="var(${hi?'--cobink':'--line'})" stroke-width="${hi?2:1.5}" marker-end="url(#${hi?'ta-on':'ta-def'})"/>`;
+      });
+      if(n.leaf&&n.next){
+        const B=document.querySelector(`[data-tn="${n.next}"]`)?.getBoundingClientRect();
+        if(B&&Math.abs(P.top-B.top)<10){
+          const x1=P.right-wrap.left+2,x2=B.left-wrap.left-3,y=P.top+P.height/2-wrap.top;
+          paths+=`<line x1="${x1}" y1="${y}" x2="${x2}" y2="${y}" stroke="var(--line)" stroke-width="1.5" stroke-dasharray="3 2" marker-end="url(#ta-def)"/>`;
+        }
+      }
+    }
+  }
+  $('tree-wires').innerHTML=defs+paths;
 }
 function drawPoolWires(s){
-  // 磁碟頁排成多列時，線會被第一列擋住，乾脆不畫
   const tiles=$('disk').children,many=tiles[0].offsetTop!==tiles[tiles.length-1].offsetTop;
   $('pool-wires').style.height=many?'14px':'';
   if(many){$('pool-wires').innerHTML='';return}
@@ -1010,100 +863,53 @@ function drawPoolWires(s){
     const fr=document.querySelector(`[data-k="f${i}"]`)?.getBoundingClientRect();
     const dk=document.querySelector(`[data-k="d${f.id}"]`)?.getBoundingClientRect();
     if(!fr||!dk)return '';
-    const x1=fr.left+fr.width/2-sv.left,y1=0,x2=dk.left+dk.width/2-sv.left,y2=Math.max(42,dk.top-sv.top-2);
+    const x1=fr.left+fr.width/2-sv.left,y1=fr.bottom-sv.top+2,x2=dk.left+dk.width/2-sv.left,y2=dk.top-sv.top-2,dy=y2-y1;
     const hot=f.dirty,on=f.id===view;
     const col=hot?'--hot':on?'--cobink':'--line',mk=hot?'pa-hot':on?'pa-on':'pa-def',sw=on||hot?2.5:1.8;
-    return `<path d="M${x1} ${y1}C${x1} ${y2*.55} ${x2} ${y2*.45} ${x2} ${y2}" fill="none" stroke="var(${col})" stroke-width="${sw}" marker-end="url(#${mk})"/>`;
+    return `<path d="M${x1} ${y1}C${x1} ${y1+dy*.55} ${x2} ${y1+dy*.45} ${x2} ${y2}" fill="none" stroke="var(${col})" stroke-width="${sw}" marker-end="url(#${mk})"/>`;
   }).join('');
   $('pool-wires').innerHTML=defs+lines;
 }
-// ---- B+ Tree 節點的畫面 ----
-const isNode=(s,id)=>s.nodes.includes(id);
-const cells=b=>{const leaf=b[0]===2,h=leaf?4:6,nk=b[0]===1||leaf?u16(b,2):0,dir=NH+nk*2;
-  return {leaf,nk,dir,c:Array.from({length:nk},(_,i)=>{const o=u16(b,NH+i*2);if(o<dir)return null;const kl=u16(b,o),e=o+h+kl,vl=leaf?u16(b,o+2):0;
-    return {i,o,l:h+kl+vl,k:b.slice(o+h,e),v:leaf?b.slice(e,e+vl):null,ch:leaf?0:u32(b,o+2)}}).filter(Boolean)}};
-const usedOf=N=>N.c.reduce((m,x)=>Math.max(m,x.o+x.l),N.dir);
-const nodeMini=(b,win)=>`<span class="mini"><i style="left:0;width:max(3px,${pc(usedOf(cells(b)))})"></i>${win?`<u style="width:${pc(win)}"></u>`:''}</span>`;
-const card=(h,n,p)=>`<div><h3>${h}</h3><div class="num">${n}</div><p>${p}</p></div>`;
-// 從上面的格子連到長條裡的位置；at(x) 是 0..1 的比例
-function wires(L,at){
+function wires(L,atFn){
   const sv=$('wires').getBoundingClientRect(),br=$('bar').getBoundingClientRect(),w=$('bar').clientWidth;
-  $('wires').innerHTML=L.map(x=>{const r=document.querySelector(`[data-k="s${x.i}"]`).getBoundingClientRect(),x1=r.left+r.width/2-sv.left,y1=Math.min(0,r.bottom-sv.top),x2=br.left-sv.left+at(x)*w,on=x.i===sel;
+  $('wires').innerHTML=L.map(x=>{const r=document.querySelector(`[data-k="s${x.i}"]`).getBoundingClientRect(),x1=r.left+r.width/2-sv.left,y1=Math.min(0,r.bottom-sv.top),x2=br.left-sv.left+atFn(x)*w,on=x.i===sel;
     return `<path d="M${x1} ${y1}C${x1} 24 ${x2} 20 ${x2} 46" fill="none" stroke="var(${on?'--ink':'--line'})" stroke-width="${on?2.5:1.5}"/>`}).join('');
 }
-function drawNode(s){
-  const b=bytes(s,view),N=cells(b),used=usedOf(N),mem=view in s.table,kind=N.leaf?'葉節點':b[0]===1?'內部節點':'還沒寫入';
+function drawPage(s){
+  const b=bytes(s,view);
+  $('pt').textContent=`第 ${view} 頁`;
+  if(!view){
+    $('scale').hidden=true;
+    $('ps').textContent='meta 頁';
+    $('slots').innerHTML=[['magic',0,8,dec.decode(b.slice(0,8))],['version',8,4,u32(b,8)],['pageSize',12,4,u32(b,12)],['numPages',16,4,u32(b,16)],['freeHead',20,4,u32(b,20)],['root',24,4,u32(b,24)]].map(([n,o,l,v])=>`<div class="cell" data-k="m${o}"><b>${n}</b><span>${esc(v)}</span><span class="mono">${hex(b,o,l)}</span></div>`).join('');
+    $('wires').innerHTML='';$('bar').innerHTML='<span class="dir" style="left:0;width:68px">meta 28B</span><span class="fr" style="left:68px;right:0">0</span>';$('axis').innerHTML='<span style="left:0">0..28</span><span style="right:0">4096</span>';
+    $('lt2').textContent='Meta 頁';$('sum').innerHTML=card('root',u32(b,24),'B+ Tree 根節點頁號')+card('numPages',u32(b,16),'總頁數')+card('pageSize',u32(b,12),'每頁 bytes');
+    return;
+  }
+  const N=cells(b),used=usedOf(N),mem=view in s.table,kind=N.leaf?'葉節點':view===u32(s.disk[0],24)?'根（內部節點）':'內部節點';
   if(sel>=N.nk)sel=0;
-  $('ps').textContent=`${kind}，${mem?`frame ${s.table[view]} 裡的版本`:'磁碟上的版本'}，用了 ${used} bytes`;
-  $('slots').innerHTML=`<div class="cell" data-k="hdr"><b>header</b><span>type ${b[0]}，${N.nk} 個 key，${N.leaf?`next ${u32(b,4)}`:`first ${u32(b,8)}`}</span><span class="mono">${hex(b,0,12)}</span></div>`+
-   Array.from({length:N.nk},(_,i)=>`<button type="button" class="cell${i===sel?' sel':''}" data-k="s${i}" data-s="${i}"><b>offset [${i}]</b><span>${u16(b,NH+i*2)||'還沒寫'}</span><span class="mono">${hex(b,NH+i*2,2)}</span></button>`).join('');
-  // 節點通常只用一頁的一小段，放大有用到的部分，下面再畫真實比例
+  $('ps').textContent=`${kind} · ${mem?`frame ${s.table[view]}`:'磁碟'} · ${used} / 4096B`;
+  $('slots').innerHTML=`<div class="cell" data-k="hdr"><b>header</b><span>type ${b[0]} · ${N.nk} keys · ${N.leaf?`next ${u32(b,4)}`:`first ${u32(b,8)}`}</span><span class="mono">${hex(b,0,12)}</span></div>`+
+   Array.from({length:N.nk},(_,i)=>`<button type="button" class="cell${i===sel?' sel':''}" data-k="s${i}" data-s="${i}"><b>offset[${i}]</b><span>${u16(b,NH+i*2)||'—'}</span><span class="mono">${hex(b,NH+i*2,2)}</span></button>`).join('');
   let span=128;while(span<used)span*=2;
   const w=$('bar').clientWidth,p=n=>n/span*100+'%',px=n=>n/span*w;
-  $('bar').innerHTML=`<span class="dir" style="left:0;width:${p(NH)}">${px(NH)>50?'header':''}</span>`+
-   (N.nk?`<span class="dir off" title="offset 陣列" style="left:${p(NH)};width:${p(N.nk*2)}">${px(N.nk*2)>46?'offset':''}</span>`:'')+
-   (used<span?`<span class="fr" style="left:${p(used)};width:${p(span-used)}">${px(span-used)>40?'空閒':''}</span>`:'')+
-   N.c.map(x=>{const k=label(x.k),W=px(x.l);return `<button type="button" class="r${x.i===sel?' sel':''}" data-k="r${x.i}" data-m="r${view}-${x.i}" data-s="${x.i}" aria-label="第 ${x.i} 個 cell，${esc(k)}，${x.l} bytes" style="left:${p(x.o)};width:${p(x.l)}">${W>k.length*8+12?`${esc(k)}<br>${N.leaf?esc(label(x.v).slice(0,18)):`→ 頁 ${x.ch}`}`:W>18?x.i:''}</button>`}).join('');
-  $('axis').innerHTML=`<span style="left:0">0</span>${px(N.dir)>60?`<span style="left:${p(N.dir)};transform:translateX(-50%)">${N.dir}</span>`:''}${px(used)>px(N.dir)+60&&px(span-used)>60?`<span style="left:${p(used)};transform:translateX(-50%)">${used}</span>`:''}<span style="right:0">${span}</span>`;
+  $('bar').innerHTML=`<span class="dir" style="left:0;width:${p(NH)}">${px(NH)>46?'hdr 12B':''}</span>`+
+   (N.nk?`<span class="off" style="left:${p(NH)};width:${p(N.nk*2)}">${px(N.nk*2)>34?'off':''}</span>`:'')+
+   (used<span?`<span class="fr" style="left:${p(used)};width:${p(span-used)}">${px(span-used)>40?'0':''}</span>`:'')+
+   N.c.map(x=>{const k=label(x.k),W=px(x.l);return `<button type="button" class="r${x.i===sel?' sel':''}" data-k="r${x.i}" data-m="r${view}-${x.i}" data-s="${x.i}" style="left:${p(x.o)};width:${p(x.l)}">${W>k.length*8+12?`${esc(k)}<br>${N.leaf?esc(label(x.v).slice(0,14)):`→ 頁${x.ch}`}`:W>18?x.i:''}</button>`}).join('');
+  $('axis').innerHTML=`<span style="left:0">0</span>${px(N.dir)>48?`<span style="left:${p(N.dir)};transform:translateX(-50%)">${N.dir}</span>`:''}${px(used)>px(N.dir)+48&&px(span-used)>48?`<span style="left:${p(used)};transform:translateX(-50%)">${used}</span>`:''}<span style="right:0">${span}</span>`;
   $('scale').hidden=span>=PS;
-  $('scale').innerHTML=`${nodeMini(b,span)}<span>整頁 4096 bytes 的真實比例，上面放大的是框起來的前 ${span} bytes</span>`;
+  $('scale').innerHTML=`${nodeMini(b,span)}<span>4096B 比例（上圖放大前 ${span}B）</span>`;
   wires(N.c,x=>(x.o+x.l/2)/span);
-  drawLogic(s,N,b);
-  // 說明卡
   const x=N.c.find(x=>x.i===sel);
-  $('lt2').textContent=x?`怎麼從第 ${view} 頁讀出第 ${sel} 個 key`:'怎麼從頁裡讀出 key';
-  $('sum').innerHTML=!x?'<p>這個節點沒有 key。</p>':card('頁從檔案哪裡開始',view*PS,`${view} × 4096`)+card('offset 在頁內哪裡',NH+sel*2,`header 12 bytes，加上 ${sel} × 2`)+card('offset 裡寫了什麼',x.o,'cell 在頁內的位置，2 bytes，低位在前')+card('cell 在檔案哪裡',view*PS+x.o,`${view*PS} + ${x.o}，長 ${x.l} bytes：`+(N.leaf?`klen ${x.k.length}、vlen ${x.v.length}，再來是 key 和 value`:`klen ${x.k.length}、右邊的子節點 ${x.ch}，再來是 key`));
+  $('lt2').textContent=x?`頁 ${view} · cell ${sel}`:`頁 ${view}`;
+  $('sum').innerHTML=!x?'':card('頁偏移',view*PS,`${view} × 4096`)+card('offset 位置',NH+sel*2,`12 + ${sel} × 2`)+card('cell 偏移',x.o,'頁內起點')+card('檔案位置',view*PS+x.o,`長 ${x.l}B`);
 }
-function drawLogic(s,N,b){
-  const live=s.n&&s.n.id===view,n=live?s.n:{leaf:N.leaf,next:u32(b,4),keys:N.c.map(x=>x.k),vals:N.c.map(x=>x.v),children:[u32(b,8),...N.c.map(x=>x.ch)]},q=live&&s.srch;
-  const tag=i=>q?['lo','mid','hi'].filter(t=>q[t]===i).map(t=>`<em>${t}</em>`).join(''):'';
-  const out=q?i=>i<q.lo||i>q.hi||i===q.hi&&q.mid!==undefined:()=>false;
-  const kid=i=>i<n.children.length?`<div class="nk"><span></span><button type="button" class="cell kid" data-k="c${i}" data-v="${n.children[i]}"><b>頁 ${n.children[i]}</b><span>children[${i}]</span></button></div>`:'';
-  $('lh').textContent=live?'decode 出來的 node（記憶體裡的複本）':'這一頁代表的 node';
-  $('logic').innerHTML=(n.leaf?'':kid(0))+n.keys.map((k,i)=>`<div class="nk${out(i)?' dim':''}"><span>${i}${tag(i)}</span><div class="cell" data-k="n${i}"><b>${esc(label(k))}</b><span>${n.leaf?esc(label(n.vals[i])):'分隔 key'}</span></div></div>`+(n.leaf?'':kid(i+1))).join('')+
-   (q?`<div class="nk"><span>${n.keys.length}${tag(n.keys.length)}</span><div class="cell gone" data-k="nend"><b>結尾</b><span>沒有 key</span></div></div>`:'')+
-   (n.leaf?`<div class="nk"><span></span>${n.next?`<button type="button" class="cell kid" data-v="${n.next}"><b>頁 ${n.next}</b><span>next，右邊的葉</span></button>`:'<div class="cell gone"><b>0</b><span>next，沒有了</span></div>'}</div>`:'');
-}
-function drawPage(s){
-  if(view>=pages(s))view=1;
-  const b=bytes(s,view),mem=view in s.table;
-  const cell=(cls,k,t,l,h,extra='')=>`<${k[0]==='s'?'button type="button"':'div'} class="cell ${cls}" data-k="${k}" ${extra}><b>${t}</b><span>${l}</span><span class="mono">${h}</span></${k[0]==='s'?'button':'div'}>`;
-  $('pt').textContent=`第 ${view} 頁的內容`;
-  const nd=isNode(s,view);$('nodebox').hidden=!nd;$('scale').hidden=true;
-  if(nd){drawNode(s);return}
-  if(!view||isFree(s,view)){
-    $('ps').textContent=view?'在 free list 裡，還沒有人用':'整個檔案的說明，由 Pager 管理';
-    $('slots').innerHTML=(view?[['下一個空頁',0,4,u32(b,0)||'0（沒有了）']]:[['magic',0,8,dec.decode(b.slice(0,8))],['version',8,4,u32(b,8)],['pageSize',12,4,u32(b,12)],['numPages',16,4,u32(b,16)],['freeHead',20,4,u32(b,20)],['root',24,4,u32(b,24)]]).map(([n,o,l,v])=>cell('','m'+o,n,`第 ${o} byte：${esc(v)}`,hex(b,o,l))).join('');
-    $('wires').innerHTML='';$('bar').innerHTML=`<span class="fr" style="left:0;right:0">其餘都是 0</span>`;$('axis').innerHTML='<span style="left:0">0</span><span style="right:0">4096</span>';locate(s);return}
-  const n=Math.min(numSlots(b),1023),fe=freeEnd(b),L=layout(b),fs=freeSpace(b),dirEnd=4+n*4;
-  $('ps').textContent=(mem?`frame ${s.table[view]} 裡的版本`:'磁碟上的版本')+(fe?`，連續空閒 ${fs} bytes`:'，全部是 0，還沒初始化');
-  if(sel>=n)sel=0;
-  $('slots').innerHTML=cell('','hdr','header',`${n} 個 slot，freeEnd ${fe}`,hex(b,0,4))+Array.from({length:n},(_,i)=>{const [o,l]=slotAt(b,i);return cell((o?'':'gone')+(i===sel?' sel':''),'s'+i,`slot ${i}`,o?`從 ${o}，長 ${l}`:'已刪除',hex(b,4+i*4,4),`data-s="${i}"`)}).join('');
-  const w=$('bar').clientWidth,fePx=fe/PS*w,dirPx=Math.min(fePx,Math.max(3,dirEnd/PS*w)),frPx=Math.max(0,fePx-dirPx);
-  $('bar').innerHTML=`<span class="dir" title="header 4 + ${n} slot × 4 = ${dirEnd} bytes" style="left:0;width:${dirPx}px"></span>`+(fs>0?`<span class="fr" data-k="free0" style="left:${dirPx}px;width:${frPx}px">${frPx>70?`空閒<br>${fs}`:''}</span>`:'')+
-   L.map(x=>{const px=x.l/PS*w;if(x.i===undefined)return `<span class="dead" style="left:${pc(x.o)};width:${pc(x.l)}">${px>44?`<span>洞 ${x.l}</span>`:''}</span>`;
-    const t=label(b.slice(x.o,x.o+x.l));return `<button type="button" class="r${x.i===sel?' sel':''}" data-k="r${x.i}" data-m="r${view}-${x.i}" data-s="${x.i}" aria-label="slot ${x.i}，${esc(t)}，${x.l} bytes" style="left:${pc(x.o)};width:${pc(x.l)}">${px>105?esc(t.length>13?t.slice(0,12)+'…':t)+`<br>${x.l} bytes`:px>22?'s'+x.i:''}</button>`}).join('');
-    $('axis').innerHTML=`<span style="left:0">目錄 0..${dirEnd}</span>${fePx>140&&fePx<w-85?`<span style="left:${pc(fe)};transform:translateX(-50%)">freeEnd ${fe}</span>`:''}<span style="right:0">4096</span>`;
-  wires(L.filter(x=>x.i!==undefined),x=>(x.o+x.l/2)/PS);
-  locate(s);
-}
-function locate(s){
-  const b=bytes(s,view),ok=view&&!isFree(s,view)&&sel<numSlots(b),[o,l]=ok?slotAt(b,sel):[0,0],a=4+sel*4;
-  $('lt2').textContent=ok?`怎麼用地址 (${view},${sel}) 找到資料`:'怎麼用地址找到資料';
-  $('sum').innerHTML=!ok?'<p>這一頁沒有 slot。點另一頁看看。</p>':
-   card('頁從檔案哪裡開始',view*PS,`${view} × 4096`)+card('slot 在頁內哪裡',a,`header 4 bytes，加上 ${sel} × 4`)+
-   (o?card('slot 裡寫了什麼',`${o}, ${l}`,'offset 和 length，各 2 bytes，低位在前')+card('紀錄在檔案哪裡',view*PS+o,`${view*PS} + ${o}，讀 ${l} bytes${view in s.table&&s.frames[s.table[view]].dirty?'。這頁是 dirty，磁碟上可能還沒有這筆':''}`):card('slot 裡寫了什麼','0','offset 是 0，代表已刪除，找到這裡就停'));
-}
-function fields(s){
-  const d=OP.find(o=>o[0]===op),ps=[];for(let i=1;i<pages(s);i++)if(!isFree(s,i)&&(d[6]==='all'||(d[6]==='leaf'?isNode(s,i)&&bytes(s,i)[0]===2:!isNode(s,i))))ps.push(i);
-  if(op==='seek')ps.sort((a,b)=>isNode(s,b)-isNode(s,a)||a-b);
-  const keep=(e,h)=>{const v=e.value;if(e.dataset.h!==h){e.innerHTML=h;e.dataset.h=h;if([...e.options].some(o=>o.value===v))e.value=v}};
-  keep($('f-page'),ps.map(i=>`<option value="${i}">第 ${i} 頁${isNode(s,i)?bytes(s,i)[0]===1?'，內部節點':'，葉節點':''}${i in s.table?'（在記憶體）':''}</option>`).join(''));
-  const b=bytes(s,+$('f-page').value||1);
-  keep($('f-slot'),Array.from({length:Math.min(numSlots(b),1023)},(_,i)=>{const [o,l]=slotAt(b,i);return `<option value="${i}">${i}：${o?esc(label(b.slice(o,o+l))):'已刪除'}</option>`}).join('')||'<option value="0">0：沒有資料</option>');
-  $('lp').hidden=!d[2];$('ls').hidden=!d[3];$('lt').hidden=$('ll').hidden=!d[4];$('lk').hidden=!d[7];$('ltx').textContent=d[7]?'新的 value':'內容';
-  for(const i of['lp','ls','lt','ll','lk'])$(i).style.display=$(i).hidden?'none':'';
-  $('lenlab').textContent=`長度 ${$('f-len').value}B`;$('ophelp').hidden=true;
+function fields(){
+  const d=OP.find(o=>o[0]===op);
+  $('lk').style.display=d[2]?'':'none';
+  $('lt').style.display=$('ll').style.display=d[3]?'':'none';
+  $('lenlab').textContent=+$('f-len').value?`長度 ${$('f-len').value}B`:'長度 自動';
   document.querySelectorAll('#ops button').forEach(e=>e.setAttribute('aria-pressed',scen<0&&e.dataset.o===op));
   document.querySelectorAll('#scen button').forEach((e,i)=>e.setAttribute('aria-pressed',i===scen));
 }
@@ -1111,14 +917,11 @@ function go(i,fly=true){
   at=Math.max(0,Math.min(i,list.length-1));const x=list[at];view=x.view;
   const m=x.on.map(k=>/^[srn](\d+)$/.exec(k)).find(Boolean);if(m)sel=+m[1];
   draw();
-  if(follow&&innerWidth<900){const e=document.querySelector('.on');if(e){const r=e.getBoundingClientRect(),h=innerHeight-document.querySelector('.player').offsetHeight;if(r.top<0||r.bottom>h)scrollBy({top:r.top-h/3,behavior:calm.matches?'auto':'smooth'})}}
-  // 大螢幕上只有標出來的東西超出畫面時才捲動
-  else if(follow){const e=[...document.querySelectorAll('.on')].pop();if(e){const r=e.getBoundingClientRect(),h=innerHeight-document.querySelector('.player').offsetHeight-12,d=r.bottom>h?r.bottom-h:r.top<12?r.top-12:0;if(d)scrollBy({top:d,behavior:calm.matches?'auto':'smooth'})}}
   if(fly&&x.fly&&!calm.matches)ghost(...x.fly);
 }
 function ghost(a,b,t){
   document.querySelectorAll('.ghost').forEach(e=>e.remove());
-  const q=k=>(k==='go'?$('go'):document.querySelector(`[data-k="${k}"]`))?.getBoundingClientRect(),A=q(a),B=q(b);if(!A||!B)return;
+  const q=k=>document.querySelector(`[data-k="${k}"]`)?.getBoundingClientRect(),A=q(a),B=q(b);if(!A||!B)return;
   const g=document.createElement('div');g.className='ghost';g.textContent=t;document.body.append(g);
   const w=g.offsetWidth,h=g.offsetHeight,p=r=>`translate(${Math.max(4,Math.min(innerWidth-w-4,r.left+r.width/2-w/2))}px,${r.top+r.height/2-h/2}px)`;
   g.style.left=g.style.top=0;
@@ -1128,37 +931,30 @@ const stop=()=>{clearInterval(timer);timer=0};
 const tick=()=>{if(at>=list.length-1){stop();draw()}else{go(at+1);if(at>=list.length-1){stop();$('play').textContent='重播'}}};
 const play=()=>{stop();timer=setInterval(tick,+$('speed').value);$('play').textContent='暫停'};
 function run(f,start=true){
-  stop();S=clone(S);S.n=S.srch=null;steps=[];stack=[];const ret=f();list=steps;steps=null;
+  stop();S=clone(S);S.n=S.srch=null;steps=[];stack=[];f();list=steps;steps=null;
   if(start)timer=setInterval(tick,+$('speed').value);
-  if(follow)scrollTo({top:document.querySelector('main').offsetTop-4,behavior:calm.matches?'auto':'smooth'});
-  go(0);return ret;
+  go(0);
 }
 const scenario=(i,start)=>{init();scen=i;run(SC[i][2],start)};
-$('scen').innerHTML=[['B+ Tree 節點',0,NSC],['儲存層',NSC,SC.length]].map(([t,a,b])=>`<div class="row"><span class="grp">${t}</span>${SC.slice(a,b).map((s,i)=>`<button type="button" data-i="${a+i}" title="${s[1]}">${s[0]}</button>`).join('')}</div>`).join('');
+$('scen').innerHTML=SC.map((s,i)=>`<button type="button" data-i="${i}" title="${s[1]}">${s[0]}</button>`).join('');
 $('ops').innerHTML=OP.map(o=>`<button type="button" data-o="${o[0]}">${o[1]}</button>`).join('');
 $('scen').onclick=e=>{const b=e.target.closest('button');if(b){follow=true;scenario(+b.dataset.i,true)}};
-$('ops').onclick=e=>{const b=e.target.closest('button');if(b){op=b.dataset.o;scen=-1;fields(cur())}};
+$('ops').onclick=e=>{const b=e.target.closest('button');if(b){op=b.dataset.o;scen=-1;fields()}};
 $('go').onclick=()=>{
   scen=-1;follow=true;S=list.at(-1)?.s||S;
-  if(op==='addPage'&&pages(S)>=16&&!u32(S.disk[0],20)){$('ophelp').textContent='已達 15 頁上限，請先重設。';$('ophelp').hidden=false;return}
-  const p=+$('f-page').value,s=+$('f-slot').value,r=mk($('f-text').value,+$('f-len').value);const q=enc.encode($('f-key').value);
-  const ret=run(()=>op==='seek'?seek(p,q):op==='setValue'?setValue(p,q,r):OPS[op](p,s,r));
-  if(ret?.next)$('f-page').value=ret.next};
-$('reset').onclick=()=>{init();stop();scen=-1;list=[{s:clone(S),stack:[],line:'',say:'資料重設好了。選一個操作，按「執行」。',on:[],view:1}];go(0)};
-$('f-page').onchange=$('f-len').oninput=()=>{if(scen>=0)scen=-1;fields(cur())};
+  const q=enc.encode($('f-key').value),v=mk($('f-text').value,+$('f-len').value);
+  run(()=>op==='get'?OPS.get(q):op==='put'?OPS.put(q,v):OPS[op]());
+};
+$('reset').onclick=()=>{init();stop();scen=-1;list=[{s:clone(S),stack:[],line:'',say:'已重設為三層 B+ Tree。',on:[],view:1}];go(0)};
+$('f-len').oninput=()=>{if(scen>=0)scen=-1;fields()};
 $('prev').onclick=()=>{stop();go(at-1,false)};$('next').onclick=()=>{stop();go(at+1)};
 $('play').onclick=()=>{follow=true;if(timer){stop();draw()}else{if(at>=list.length-1)go(0);play()}};
 $('prog').oninput=e=>{stop();go(+e.target.value,false)};
 $('speed').onchange=()=>{if(timer)play()};
-for(const i of['disk','frames','logic'])$(i).onclick=e=>{const b=e.target.closest('[data-v]');if(b){stop();view=+b.dataset.v;sel=0;draw()}};
+for(const i of['disk','frames','tree'])$(i).onclick=e=>{const b=e.target.closest('[data-v]');if(b){stop();view=+b.dataset.v;sel=0;draw()}};
 for(const i of['slots','bar'])$(i).onclick=e=>{const b=e.target.closest('[data-s]');if(b){stop();sel=+b.dataset.s;draw()}};
-let lastW=0;const ro=new ResizeObserver(()=>{const w=$('bar').clientWidth;if(w!==lastW){lastW=w;if(list.length){drawPoolWires(cur());drawPage(cur());mark(list[at].on)}}});ro.observe($('bar'));
-const hot=self.claude?.hot,start=d=>{
-  if(d?.t!==undefined){$('f-text').value=d.t;$('f-len').value=d.l;if(d.k!==undefined)$('f-key').value=d.k;op=d.op}
-  scenario(d?.sc>=0?d.sc:0,!d?.sc&&!calm.matches);
-};
-hot?.snapshot?.(()=>({t:$('f-text').value,l:$('f-len').value,k:$('f-key').value,op,sc:scen}));
-hot?.ready?hot.ready(start):start(hot?.data);
+let lastW=0;const ro=new ResizeObserver(()=>{const w=$('bar').clientWidth;if(w!==lastW){lastW=w;if(list.length){drawPoolWires(cur());drawTree(cur());drawPage(cur());mark(list[at].on)}}});ro.observe($('bar'));
+scenario(0,!calm.matches);
 }
 </script>
 </body>
