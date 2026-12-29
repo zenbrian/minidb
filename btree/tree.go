@@ -3,12 +3,12 @@ package btree
 import (
 	"errors"
 	"fmt"
+	"slices"
 
+	"minidb"
 	"minidb/buffer"
 	"minidb/page"
 )
-
-var errTODO = errors.New("btree: TODO") // 全部做完後把這行刪掉
 
 // maxDepth 是從根走到葉最多幾層。正常的樹只有 3～4 層，走超過代表指標壞了（繞圈圈）。
 const maxDepth = 32
@@ -37,23 +37,41 @@ func Open(pool *buffer.Pool, meta Meta) (*Tree, error) {
 	if t.root != 0 {
 		return t, nil
 	}
-	// TODO(步驟 3)：建立空的樹（提示 2）
-	//   1. pool.NewPage() 拿一頁
-	//   2. 把空的葉節點 encode 進去，然後 UnpinPage（內容改過了，dirty 要傳什麼？）
-	//   3. pool.FlushPage 把這一頁寫到磁碟
-	//   4. 最後才 meta.SetRoot，並記到 t.root。為什麼 3 要在 4 前面？（1.2 節）
-	return nil, errTODO
+	f, err := pool.NewPage()
+	if err != nil {
+		return nil, err
+	}
+	id := f.ID()
+	encErr := (&node{leaf: true}).encode(f.Data())
+	uerr := pool.UnpinPage(id, encErr == nil)
+	if encErr != nil {
+		return nil, encErr
+	}
+	if uerr != nil {
+		return nil, uerr
+	}
+	if err := pool.FlushPage(id); err != nil {
+		return nil, err
+	}
+	if err := meta.SetRoot(id); err != nil {
+		return nil, err
+	}
+	t.root = id
+	return t, nil
 }
 
 // withPage 借出第 id 頁交給 fn，fn 結束後一定會還（就算 fn 回傳錯誤）。
 // fn 回傳 dirty = true 表示它改了 buf。buf 只能在 fn 裡面用，不能帶出去。
 func (t *Tree) withPage(id page.PageID, fn func(buf []byte) (dirty bool, err error)) error {
-	// TODO(步驟 1)：（提示 1）
-	//   1. FetchPage，失敗就直接回傳（沒借到，不用還）
-	//   2. 呼叫 fn(f.Data())，先把 dirty 和 err 記下來
-	//   3. UnpinPage(id, dirty)：不管 fn 有沒有出錯都要做
-	//   4. fn 有錯就回傳 fn 的錯；沒有的話，回傳 UnpinPage 的錯
-	return errTODO
+	f, err := t.pool.FetchPage(id)
+	if err != nil {
+		return err // 沒借到頁就不能呼叫 f.Data()，也不用還
+	}
+	dirty, err := fn(f.Data())
+	if uerr := t.pool.UnpinPage(id, dirty); err == nil {
+		err = uerr
+	}
+	return err
 }
 
 // readNode 讀出第 id 頁的節點（已寫好，示範 withPage 怎麼用）。
@@ -73,32 +91,54 @@ func (t *Tree) readNode(id page.PageID) (*node, error) {
 
 // writeNode 把 n 寫進第 id 頁。放不下回傳 ErrNodeFull，頁的內容不變。
 func (t *Tree) writeNode(id page.PageID, n *node) error {
-	// TODO(步驟 2)：用 withPage 呼叫 n.encode。encode 失敗時頁沒有被改，dirty 要是多少？
-	return errTODO
+	return t.withPage(id, func(buf []byte) (bool, error) {
+		err := n.encode(buf)
+		return err == nil, err
+	})
 }
 
 // findLeaf 從根往下走，找到 key 應該在的葉節點。回傳它的頁號和內容。
 func (t *Tree) findLeaf(key []byte) (page.PageID, *node, error) {
-	// TODO(步驟 4)：（提示 3）
-	//   從 t.root 開始，最多走 maxDepth 次：
-	//     讀節點 → 是葉就回傳 → 不是就用 childIndex 換到下一頁
-	//   走完還沒到葉 → 回傳 ErrTooDeep
-	return 0, nil, errTODO
+	id := t.root
+	for range maxDepth {
+		n, err := t.readNode(id)
+		if err != nil {
+			return 0, nil, err
+		}
+		if n.leaf {
+			return id, n, nil
+		}
+		id = n.children[n.childIndex(key)]
+	}
+	return 0, nil, ErrTooDeep
 }
 
 // Get 回傳 key 的 value。找不到回傳 minidb.ErrNotFound。
 func (t *Tree) Get(key []byte) ([]byte, error) {
-	// TODO(步驟 4)：findLeaf 找到葉，再用 search 找位置（要 import "minidb"）
-	return nil, errTODO
+	_, n, err := t.findLeaf(key)
+	if err != nil {
+		return nil, err
+	}
+	i, found := n.search(key)
+	if !found {
+		return nil, minidb.ErrNotFound
+	}
+	return n.vals[i], nil
 }
 
 // Put 寫入 key。已經存在就覆寫。
 // 葉節點放不下回傳 ErrNodeFull，樹的內容不變（第 13 天會改成分裂）。
 func (t *Tree) Put(key, value []byte) error {
-	// TODO(步驟 5)：（提示 4）
-	//   1. findLeaf，再 search
-	//   2. 找到了：換掉 vals[i]
-	//      沒找到：在 keys 和 vals 的第 i 個位置插入，用 slices.Insert（要 import "slices"）
-	//   3. writeNode 寫回同一頁
-	return errTODO
+	id, n, err := t.findLeaf(key)
+	if err != nil {
+		return err
+	}
+	i, found := n.search(key)
+	if found {
+		n.vals[i] = value
+	} else {
+		n.keys = slices.Insert(n.keys, i, key)
+		n.vals = slices.Insert(n.vals, i, value)
+	}
+	return t.writeNode(id, n)
 }

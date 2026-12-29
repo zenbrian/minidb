@@ -3,6 +3,9 @@ package btree
 import (
 	"bytes"
 	"errors"
+	"fmt"
+	"math/rand"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -267,6 +270,45 @@ func TestOpenCrash(t *testing.T) {
 	}
 }
 
+// orderMeta 在 SetRoot 被呼叫的當下，記下磁碟上的根頁能不能解碼。
+type orderMeta struct {
+	Meta
+	path  string
+	calls int
+	err   error
+}
+
+func (m *orderMeta) SetRoot(id page.PageID) error {
+	m.calls++
+	data, err := os.ReadFile(m.path)
+	if err == nil {
+		off := int(id) * page.PageSize
+		_, err = decode(data[off : off+page.PageSize])
+	}
+	m.err = err
+	return m.Meta.SetRoot(id)
+}
+
+// 步驟 3：呼叫 SetRoot 的時候，根頁必須已經在磁碟上，不然在兩步中間當機就打不開了。
+func TestOpenOrder(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tree.db")
+	pg, err := page.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pg.Close()
+	m := &orderMeta{Meta: pg, path: path}
+	if _, err := Open(buffer.NewPool(pg, 2), m); err != nil {
+		t.Fatal(err)
+	}
+	if m.calls != 1 {
+		t.Fatalf("SetRoot 被呼叫 %d 次，預期 1 次", m.calls)
+	}
+	if m.err != nil {
+		t.Fatalf("SetRoot 時根頁還沒寫到磁碟: %v", m.err)
+	}
+}
+
 // 步驟 4：在三層的樹裡找每一個 key，還有它們之間的空隙。
 func TestGet(t *testing.T) {
 	e := newEnv(t, 1) // 只有一格也要能走完：讀完一個節點就還，才去借下一個
@@ -329,32 +371,125 @@ func TestPut(t *testing.T) {
 
 // ---- 你的測試 ----
 
-// TODO(步驟 6)：在三層的樹裡 Put。
-//   - e := newEnv(t, 1)，再 e.threeLevels()
-//   - 新增 "b"、"h"、"n"、"z"，再新增 "f"、"l"（比分隔 key 小一點點），覆寫 "m"（剛好等於分隔 key）
-//   - 用 e.want 檢查每一個新的和舊的 key
-//   - 用 e.pg.NumPages() 檢查頁數沒有增加（還不會分裂，不應該有新的頁）
 func TestPutThreeLevels(t *testing.T) {
-	t.Skip("TODO(步驟 6)")
+	e := newEnv(t, 1)
+	e.threeLevels()
+	pagesBefore := e.pg.NumPages()
+
+	want := map[string]string{
+		"a": "A", "c": "C", "g": "G", "i": "I",
+		"m": "M", "p": "P", "t": "T", "x": "X",
+	}
+	for _, kv := range [][2]string{
+		{"b", "B"}, {"h", "H"}, {"n", "N"}, {"z", "Z"},
+		{"f", "F"}, {"l", "L"}, {"m", "M2"}, // 覆寫剛好等於分隔 key 的 "m"
+	} {
+		e.put(kv[0], kv[1])
+		want[kv[0]] = kv[1]
+	}
+
+	for k, v := range want {
+		e.want(k, v)
+	}
+	if got := e.pg.NumPages(); got != pagesBefore {
+		t.Fatalf("頁數變成了 %d，預期維持 %d（尚未實作分裂）", got, pagesBefore)
+	}
+
+	e.reopen(true)
+	for k, v := range want {
+		e.want(k, v)
+	}
 }
 
-// TODO(步驟 7)：葉節點滿了。
-//   - 一直 Put 100 bytes 的 value（key 用 fmt.Sprintf("k%03d", i)），直到 Put 回傳錯誤，檢查是 ErrNodeFull
-//   - 失敗的那個 key 要查不到，之前的每一個都還在
-//   - 把已經有的 key 換成短的 value：要成功。換完之後，剛剛放不下的 key 就放得下了
-//   - 把已經有的 key 換成 4,000 bytes 的 value：ErrNodeFull，而且舊的 value 還在
 func TestPutFull(t *testing.T) {
-	t.Skip("TODO(步驟 7)")
+	e := newEnv(t, 4)
+	val100 := bytes.Repeat([]byte("v"), 100)
+	var count int
+	for i := 0; ; i++ {
+		k := fmt.Sprintf("k%03d", i)
+		err := e.tree.Put([]byte(k), val100)
+		if errors.Is(err, ErrNodeFull) {
+			count = i
+			break
+		}
+		if err != nil {
+			t.Fatalf("Put(%s): %v", k, err)
+		}
+	}
+	if count == 0 {
+		t.Fatal("至少應該能塞進 1 筆")
+	}
+
+	// 失敗的那筆查不到，之前寫入的都還在
+	failedKey := fmt.Sprintf("k%03d", count)
+	e.wantMissing(failedKey)
+	for i := 0; i < count; i++ {
+		e.want(fmt.Sprintf("k%03d", i), string(val100))
+	}
+
+	// 把 k000 換成短值後，騰出空間，剛剛失敗的 key 就能放進去
+	e.put("k000", "s")
+	e.put(failedKey, string(val100))
+	e.want("k000", "s")
+	e.want(failedKey, string(val100))
+
+	// 把既有 key 換成 4000 bytes → ErrNodeFull，且舊值還在
+	if err := e.tree.Put([]byte("k000"), bytes.Repeat([]byte("x"), 4000)); !errors.Is(err, ErrNodeFull) {
+		t.Fatalf("Put 4000 bytes err = %v，預期 ErrNodeFull", err)
+	}
+	e.want("k000", "s")
 }
 
-// TODO(步驟 8)：今天的完成標準——隨機 20,000 步，跟 map 比對（提示 5）。
-// 需要 import "fmt" 和 "math/rand"。
-//   - 三層的樹，frame 只有 2 格；model 是 map[string]string，先放進 threeLevels 的 8 筆
-//   - 一半：Put 隨機的 key（用少數幾個，例如 200 種）和隨機長度的 value
-//     成功 → 更新 model；ErrNodeFull → model 不變；其他錯誤 → t.Fatal
-//   - 另一半：Get 隨機的 key，跟 model 比
-//   - 每 500 步 e.reopen(true) 一次
-//   - 最後檢查 model 裡的每一個 key，並用 t.Logf 印出 ErrNodeFull 發生幾次、e.pool.Stats()
 func TestRandomTree(t *testing.T) {
-	t.Skip("TODO(步驟 8)")
+	e := newEnv(t, 2)
+	e.threeLevels()
+
+	model := map[string]string{
+		"a": "A", "c": "C", "g": "G", "i": "I",
+		"m": "M", "p": "P", "t": "T", "x": "X",
+	}
+	rng := rand.New(rand.NewSource(1))
+	randKey := func() string { return fmt.Sprintf("%c%d", 'a'+rng.Intn(26), rng.Intn(8)) }
+	randVal := func() string {
+		b := make([]byte, rng.Intn(150))
+		for i := range b {
+			b[i] = byte('a' + rng.Intn(26))
+		}
+		return string(b)
+	}
+
+	var puts, fulls, gets int
+	for step := range 20_000 {
+		k := randKey()
+		if rng.Intn(2) == 0 {
+			v := randVal()
+			err := e.tree.Put([]byte(k), []byte(v))
+			if errors.Is(err, ErrNodeFull) {
+				fulls++
+			} else if err != nil {
+				t.Fatalf("step %d: Put(%q): %v", step, k, err)
+			} else {
+				model[k] = v
+				puts++
+			}
+		} else {
+			gets++
+			if want, ok := model[k]; ok {
+				e.want(k, want)
+			} else {
+				e.wantMissing(k)
+			}
+		}
+		if step%500 == 499 {
+			e.reopen(true)
+		}
+		if t.Failed() {
+			t.Fatalf("第 %d 步出錯", step)
+		}
+	}
+
+	for k, v := range model {
+		e.want(k, v)
+	}
+	t.Logf("20,000 步完成：Put 成功 %d、ErrNodeFull %d、Get %d；最後一段 %s", puts, fulls, gets, e.pool.Stats())
 }

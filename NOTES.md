@@ -97,3 +97,14 @@
   - 葉節點每頁最多放 **32 筆**
   - **2 層**最多 **4,672 筆**、**3 層**最多 **682,112 筆（約 68 萬筆）**、**4 層**最多 **99,588,352 筆（近 1 億筆！）**
 - **還不懂／待探索**：如何透過 Buffer Pool 把節點串成真正的樹、實作樹的 `Get` / `Put` 與滿頁分裂（Day 12～13）。
+
+## Day 12（B+ Tree 搜尋與不分裂的插入）
+- **做了什麼**：實作 `btree/tree.go`（`withPage`、`writeNode`、`Open`、`findLeaf`、`Get`、`Put`），把 Day 8 Pager、Day 10 Buffer Pool、Day 11 `node` 串成一棵真正存在磁碟上的 B+ Tree；並完成 `TestPutThreeLevels`、`TestPutFull` 與 2 萬步隨機測試 `TestRandomTree`。
+- **學到什麼**：
+  - **`withPage` 設計模式**：把「借頁（`FetchPage`）→ 執行 `fn` → 保證歸還（`UnpinPage(id, dirty)`）」集中在一處，由 `fn` 回傳 `(dirty, err)` 告知是否修改過該頁，避免中途 `return` 漏 unpin。
+  - **建立空樹的順序**：先 `NewPage` → 編碼空葉節點（1 層樹時，根本身就是葉節點）→ `UnpinPage(true)` → **`FlushPage` 寫到磁碟** → 最後才 **`SetRoot`**，確保當機時不會讓 meta 指到一頁全 0 的壞頁。
+  - **RAM vs Disk 分工**：RAM 的 Buffer Pool 只快取最近常用的幾頁 4KB，`*node` 解碼出來用完即丟；整棵 B+ Tree 的所有內部節點與葉節點都存在 Disk 上，且一次只借 1 頁就能走完任意高度的樹。
+  - **`findLeaf` vs `Get`**：`findLeaf` 在內部節點用 `childIndex` 找到目標葉節點頁號，`Get` 拿到葉節點後再用 `search` 查該頁內的位置 `i`。
+- **實測數據**：
+  - `TestRandomTree`（3 層樹、2 格 Buffer Pool、每 500 步重開、20,000 步、2.53s）：**Put 成功 9,042 次、ErrNodeFull 994 次、Get 9,964 次**；2 格快取走 3 層樹最後一段命中率為 **0.0%**（648 次未命中、646 次換出），印證了 LRU 循環踢掉根節點的現象。
+- **還不懂／待探索**：葉節點塞滿回傳 `ErrNodeFull` 時如何一分為二（節點分裂 Split）並往上傳分隔 key 讓樹長高（Day 13）。
